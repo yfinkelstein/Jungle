@@ -1386,14 +1386,14 @@ Status TableFile::getPrefix(DB* snap_handle,
         kvs_db = g.handle->db;
     }
 
-    SizedBuf last_returned_key;
-    SizedBuf::Holder h_last_returned_key(last_returned_key);
-    prefix.copyTo(last_returned_key);
+    SizedBuf resume_key;
+    SizedBuf::Holder h_resume_key(resume_key);
+    const SizedBuf* seek_key = &prefix;
     do {
         // TODO: Not sure we can use table lookup booster.
         fs = fdb_get_nearest(kvs_db,
-                             last_returned_key.data,
-                             last_returned_key.size,
+                             seek_key->data,
+                             seek_key->size,
                              doc,
                              nearest_opt);
         if (fs != FDB_RESULT_SUCCESS) {
@@ -1421,6 +1421,10 @@ Status TableFile::getPrefix(DB* snap_handle,
         SizedBuf::Holder h_raw_meta(raw_meta); // auto free raw meta.
         raw_meta.setNeedToFree();
 
+        if (!is_prefix_match(rec_out.kv.key)) {
+            break;
+        }
+
         InternalMeta i_meta_out;
         rawMetaToUserMeta(raw_meta, i_meta_out, user_meta_out);
 
@@ -1431,7 +1435,7 @@ Status TableFile::getPrefix(DB* snap_handle,
         if (!s) {
             _log_err(myLog, "decompression failed: %d, key %s",
                      s, rec_out.kv.key.toReadableString().c_str());
-            continue;
+            return s;
         }
 
         rec_out.seqNum = doc->seqnum;
@@ -1439,17 +1443,14 @@ Status TableFile::getPrefix(DB* snap_handle,
                        ? Record::DELETION
                        : Record::INSERTION;
 
-        if (!is_prefix_match(rec_out.kv.key)) {
-            // Prefix doesn't match, exit.
-            break;
-        }
-
         SearchCbDecision dec = cb_func({rec_out});
         if (dec == SearchCbDecision::STOP) {
             return Status::OPERATION_STOPPED;
         }
-        last_returned_key.free();
-        rec_out.kv.key.copyTo(last_returned_key);
+        // ForestDB allocated this key. Retain it for the next seek after the callback returns.
+        resume_key.free();
+        rec_out.kv.key.moveTo(resume_key);
+        seek_key = &resume_key;
 
     } while (true);
 
@@ -1517,6 +1518,7 @@ Status TableFile::decompressValue(DB* parent_db,
     }
 
     SizedBuf decomp_buf(i_meta.originalValueLen);
+    SizedBuf::Holder h_decomp_buf(decomp_buf);
     ssize_t output_len =
         db_config->compOpt.cbDecompress(parent_db, rec_io.kv.value, decomp_buf);
     if (output_len != i_meta.originalValueLen) {
@@ -1529,7 +1531,7 @@ Status TableFile::decompressValue(DB* parent_db,
 
     // Switch value and free the previous (compressed) one.
     SizedBuf prev_buf = rec_io.kv.value;
-    rec_io.kv.value = decomp_buf;
+    decomp_buf.moveTo(rec_io.kv.value);
     if (free_prev_value) {
         prev_buf.free();
     }

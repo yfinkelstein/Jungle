@@ -19,6 +19,7 @@ limitations under the License.
 #include "dummy_compression.h"
 #include "internal_helper.h"
 
+#include <atomic>
 #include <vector>
 
 #include <stdio.h>
@@ -784,6 +785,64 @@ int compression_mutable_cb_wo_decompress_test(bool with_meta) {
 }
 
 
+int table_prefix_decompression_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.numL0Partitions = 1;
+    config.compOpt.cbGetMaxSize = dummy_get_max_size;
+    config.compOpt.cbCompress = dummy_compress;
+    std::atomic<bool> fail_next_read{false};
+    std::atomic<size_t> decompressions{0};
+    config.compOpt.cbDecompress = [&](jungle::DB* db,
+                                      const jungle::SizedBuf& src,
+                                      jungle::SizedBuf& dst) -> ssize_t {
+        decompressions.fetch_add(1, std::memory_order_relaxed);
+        if (fail_next_read.exchange(false, std::memory_order_relaxed)) {
+            return -1;
+        }
+        return dummy_decompress(db, src, dst);
+    };
+
+    jungle::DB* db;
+    CHK_Z( jungle::DB::open(&db, filename, config) );
+    const std::string body(256, 'x');
+    for (const std::string& key: {std::string("p-a"), std::string("p-b"), std::string("q-a")}) {
+        CHK_Z( db->set(jungle::KV(key, body)) );
+    }
+    CHK_Z( db->sync(false) );
+    CHK_Z( db->flushLogs() );
+    CHK_Z( jungle::DB::close(db) );
+    CHK_Z( jungle::DB::open(&db, filename, config) );
+
+    std::vector<std::string> keys;
+    auto collect = [&](const jungle::SearchCbParams& params) {
+        keys.push_back(params.rec.kv.key.toString());
+        return jungle::SearchCbDecision::NEXT;
+    };
+    decompressions = 0;
+    fail_next_read = true;
+    auto status = db->getRecordsByPrefix(jungle::SizedBuf("p-"), collect);
+    CHK_EQ( jungle::Status::DECOMPRESSION_FAILED, status.getValue() );
+    CHK_TRUE( keys.empty() );
+    CHK_EQ( 1, decompressions.load() );
+
+    decompressions = 0;
+    CHK_Z( db->getRecordsByPrefix(jungle::SizedBuf("p-"), collect) );
+    CHK_EQ( 2, keys.size() );
+    CHK_EQ( std::string("p-a"), keys[0] );
+    CHK_EQ( std::string("p-b"), keys[1] );
+    CHK_EQ( 2, decompressions.load() );
+
+    CHK_Z( jungle::DB::close(db) );
+    CHK_Z( jungle::shutdown() );
+
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -802,6 +861,9 @@ int main(int argc, char** argv) {
     //ts.options.printTestMessage = true;
     ts.doTest( "compression correctness test",
                compression_correctness_test );
+
+    ts.doTest( "table prefix stops on decompression failure",
+               table_prefix_decompression_test );
 
     ts.doTest( "compression small value test",
                compression_small_value_test,
