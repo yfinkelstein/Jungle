@@ -1121,8 +1121,10 @@ Status TableFile::get(DB* snap_handle,
     const DBConfig* db_config = tableMgr->getDbConfig();
     SizedBuf data_to_hash = get_data_to_hash(db_config, rec_io.kv.key, false);
 
-    // Search bloom filter first if exists.
-    if ( !snap_handle && bfByKey &&
+    // A snapshot pins this physical file. Stored values and tombstones set
+    // bits before publication, and later writes can only add false positives
+    // for an older image. Compacted files have their own filters.
+    if ( bfByKey &&
          db_config->useBloomFilterForGet &&
          !bfByKey->check(data_to_hash.data, data_to_hash.size) ) {
         return Status::KEY_NOT_FOUND;

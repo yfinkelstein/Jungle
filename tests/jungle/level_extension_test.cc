@@ -27,13 +27,20 @@ limitations under the License.
 
 namespace level_extension_test {
 
+/** Check pinned roots before and after an L0 tombstone shadows an older L1 value. */
 int flushed_tombstone_bloom_filter_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
 
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+
     jungle::DBConfig config;
     TEST_CUSTOM_DB_CONFIG(config)
     config.numL0Partitions = 1;
+    config.maxEntriesInLogFile = 1;
     config.nextLevelExtension = true;
     config.bloomFilterBitsPerUnit = 10;
     config.autoLogFlush = false;
@@ -44,27 +51,58 @@ int flushed_tombstone_bloom_filter_test() {
     jungle::FlushOptions flush;
     flush.beyondLastSync = true;
     CHK_Z(db->set(jungle::KV(key, old_value)));
+    // Rotate the victim out of the active log so both pins must read tables.
+    CHK_Z(db->set(jungle::KV("padding", "seed")));
     CHK_Z(db->flushLogs(flush));
     CHK_Z(db->compactL0(jungle::CompactOptions(), 0));
+    jungle::DB* before = nullptr;
+    CHK_Z(db->openSnapshot(&before));
     CHK_Z(db->del(key));
 
-    auto check_deleted = [&]() -> int {
+    /** Check normal lookup and tombstone-aware metadata on the given handle. */
+    auto check_deleted = [&](jungle::DB* view) -> int {
         jungle::SizedBuf value;
         jungle::SizedBuf::Holder h_value(value);
-        CHK_EQ(jungle::Status::KEY_NOT_FOUND, db->get(key, value).getValue());
+        CHK_EQ(jungle::Status::KEY_NOT_FOUND, view->get(key, value).getValue());
         jungle::Record rec;
         jungle::Record::Holder h_rec(rec);
-        CHK_EQ(jungle::Status::KEY_NOT_FOUND, db->getRecordByKey(key, rec).getValue());
-        CHK_Z(db->getRecordByKey(key, rec, true));
+        CHK_EQ(jungle::Status::KEY_NOT_FOUND, view->getRecordByKey(key, rec).getValue());
+        CHK_Z(view->getRecordByKey(key, rec, true));
         CHK_TRUE(rec.isDel());
         return 0;
     };
-    CHK_Z(check_deleted());
+    CHK_Z(check_deleted(db));
+    CHK_Z(db->set(jungle::KV("padding", "delete")));
     CHK_Z(db->flushLogs(flush)); // The tombstone is in L0, its insertion in L1.
-    CHK_Z(check_deleted());
+    CHK_Z(check_deleted(db));
+    jungle::DB* after = nullptr;
+    CHK_Z(db->openSnapshot(&after));
+    const auto prior = jungle::DB::snapshotStats();
+    CHK_Z(check_deleted(after));
+    const auto probes = jungle::DB::snapshotStats();
+    CHK_GT(probes.readerHits + probes.readerClones, prior.readerHits + prior.readerClones);
+    {
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder h_value(value);
+        CHK_Z(before->get(key, value));
+        CHK_EQ(old_value, value);
+    }
+    {
+        // This fixed absent key must be rejected before borrowing a table reader.
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder h_value(value);
+        const auto initial = jungle::DB::snapshotStats();
+        CHK_EQ(jungle::Status::KEY_NOT_FOUND,
+               after->get(jungle::SizedBuf("victim_missing"), value).getValue());
+        const auto final = jungle::DB::snapshotStats();
+        CHK_EQ(initial.readerHits, final.readerHits);
+        CHK_EQ(initial.readerClones, final.readerClones);
+    }
+    CHK_Z(jungle::DB::close(after));
+    CHK_Z(jungle::DB::close(before));
     CHK_Z(jungle::DB::close(db));
     CHK_Z(jungle::DB::open(&db, filename, config));
-    CHK_Z(check_deleted());
+    CHK_Z(check_deleted(db));
     CHK_Z(jungle::DB::close(db));
     CHK_Z(jungle::shutdown());
     TEST_SUITE_CLEANUP_PATH();

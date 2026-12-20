@@ -108,6 +108,7 @@ int concurrent_shared_snapshot_read_test() {
     config.numL0Partitions = 1;
     config.maxEntriesInLogFile = 4;
     config.nextLevelExtension = false;
+    config.bloomFilterBitsPerUnit = 10;
     config.cmpFunc = SnapshotReadGate::compare;
     config.cmpFuncParam = &gate;
     jungle::DB* db = nullptr;
