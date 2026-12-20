@@ -32,6 +32,23 @@ limitations under the License.
 
 namespace jungle {
 
+/// Number of directory cache hits.
+std::atomic<uint64_t> TableMgr::directoryHits{0};
+/// Number of full directory captures attempted.
+std::atomic<uint64_t> TableMgr::directoryBuilds{0};
+/// Number of idle readers borrowed.
+std::atomic<uint64_t> TableMgr::readerHits{0};
+/// Number of new readers cloned.
+std::atomic<uint64_t> TableMgr::readerClones{0};
+
+/// Diagnostic samples need no synchronization with the operations they count.
+DB::SnapshotStats DB::snapshotStats() {
+    return {TableMgr::directoryHits.load(std::memory_order_relaxed),
+            TableMgr::directoryBuilds.load(std::memory_order_relaxed),
+            TableMgr::readerHits.load(std::memory_order_relaxed),
+            TableMgr::readerClones.load(std::memory_order_relaxed)};
+}
+
 const size_t TableMgr::APPROX_META_SIZE = 96;
 
 TableMgr::TableMgr(DB* parent_db)
@@ -47,7 +64,7 @@ TableMgr::TableMgr(DB* parent_db)
     {}
 
 TableMgr::~TableMgr() {
-    assert(sMap.size() == 0);
+    assert(latestDirectory.expired());
 
     for (size_t ii=0; ii<compactStatus.size(); ++ii) {
         delete compactStatus[ii];
@@ -613,13 +630,12 @@ Status TableMgr::shutdown() {
     return Status();
 }
 
-Status TableMgr::cloneManifest(DB* snap_handle,
-                               const uint64_t checkpoint,
-                               const std::string& dst_path,
-                               SnapTableList*& table_list_out)
+/// Pin the latest directory before cloning the live manifest.
+Status TableMgr::cloneManifest(const std::string& dst_path,
+                               std::shared_ptr<SnapTableList>& table_list_out)
 {
     Status s;
-    EP( openSnapshot(snap_handle, checkpoint, table_list_out) );
+    EP( openSnapshot(0, table_list_out) );
 
     // Clone manifest file only when opening snapshot succeeds.
     EP( mani->clone(dst_path) );
@@ -627,15 +643,22 @@ Status TableMgr::cloneManifest(DB* snap_handle,
     return Status();
 }
 
-Status TableMgr::openSnapshot(DB* snap_handle,
-                              const uint64_t checkpoint,
-                              SnapTableList*& table_list_out)
+/// Capture immutable routing, reusing a still-pinned current directory if possible.
+Status TableMgr::openSnapshot(const uint64_t checkpoint,
+                              std::shared_ptr<SnapTableList>& table_list_out)
 {
     Status s;
-    SnapTableList* t_list = new SnapTableList();
-    {   mGuard l(sMapLock);
-        sMap.insert( std::make_pair(snap_handle, t_list) );
+    std::lock_guard<std::mutex> guard(directoryLock);
+    if (!checkpoint) {
+        table_list_out = latestDirectory.lock();
+        if (table_list_out) {
+            directoryHits.fetch_add(1, std::memory_order_relaxed);
+            return Status();
+        }
     }
+    directoryBuilds.fetch_add(1, std::memory_order_relaxed);
+    const size_t fail_at = DB::getDebugParams().failSnapshotCaptureAt;
+    auto t_list = std::make_shared<SnapTableList>();
 
     SizedBuf empty_key;
     size_t num_levels = mani->getNumLevels();
@@ -644,7 +667,8 @@ Status TableMgr::openSnapshot(DB* snap_handle,
     for (size_t ii=0; ii<num_levels; ++ii) {
         TableList tables;
         s = mani->getTablesRange(ii, empty_key, empty_key, tables);
-        if (!s) continue;
+        if (s == Status::TABLE_NOT_FOUND) continue;
+        if (!s) return s;
 
         // Tables in the stack of a table precede that table
         // (see `TableManifest::pushTablesInStack()`).
@@ -662,43 +686,35 @@ Status TableMgr::openSnapshot(DB* snap_handle,
         for (TableInfo* info: stack) entries.emplace_back(info);
     }
 
-    // If `checkpoint == 0`, take the latest one.
+    /// Capture one image per file even if migration exposed two entries.
+    auto capture = [&](TableInfo* info) -> Status {
+        auto& image = t_list->images[info->file];
+        if (image) return Status();
+        if (fail_at == t_list->images.size()) return Status::FDB_OPEN_KVS_FAIL;
+        return info->file->capture(checkpoint, image);
+    };
     for (auto& level: t_list->levels) {
         for (auto& entry: level) {
             for (TableInfo* info: entry.stack) {
-                info->file->openSnapshot(snap_handle, checkpoint);
+                EP( capture(info) );
             }
-            entry.table->file->openSnapshot(snap_handle, checkpoint);
+            EP( capture(entry.table) );
         }
     }
-
+    if (!checkpoint) latestDirectory = t_list;
     table_list_out = t_list;
     return Status();
 }
 
-Status TableMgr::closeSnapshot(DB* snap_handle) {
-    Status s;
-    SnapTableList* t_list = nullptr;
-    {   mGuard l(sMapLock);
-        auto entry = sMap.find(snap_handle);
-        assert(entry != sMap.end());
-        t_list = entry->second;
-        sMap.erase(entry);
-    }
-
-    auto close_table = [&](TableInfo* info) {
-        info->file->closeSnapshot(snap_handle);
-        info->done();
-    };
-    for (auto& level: t_list->levels) {
+/// Drop all images before releasing any associated file incarnation.
+SnapTableList::~SnapTableList() {
+    images.clear();
+    for (auto& level: levels) {
         for (auto& entry: level) {
-            for (TableInfo* info: entry.stack) close_table(info);
-            close_table(entry.table);
+            for (TableInfo* info: entry.stack) info->done();
+            entry.table->done();
         }
     }
-    delete t_list;
-
-    return Status();
 }
 
 Status TableMgr::storeManifest() {
@@ -708,14 +724,14 @@ Status TableMgr::storeManifest() {
 }
 
 Status TableMgr::getSnapTableList(DB* snap_handle,
-                                  const SnapTableList*& snap_tables_out)
+                                  const SnapTableList*& snap_tables_out) const
 {
     snap_tables_out = nullptr;
     if (!snap_handle) return Status();
     if (!snap_handle->sn || !snap_handle->sn->tableList) {
         return Status::INVALID_SNAPSHOT;
     }
-    snap_tables_out = snap_handle->sn->tableList;
+    snap_tables_out = snap_handle->sn->tableList.get();
     return Status();
 }
 

@@ -127,8 +127,26 @@ public:
      */
     bool isReadOnly() const;
 
+    /// Cumulative process counters, sampled independently for diagnostics.
+    struct SnapshotStats {
+        /// Latest captures served without enumerating tables.
+        uint64_t directoryHits;
+        /// Directory construction attempts, including historical opens.
+        uint64_t directoryBuilds;
+        /// Leases served from idle handles, including live cursors.
+        uint64_t readerHits;
+        /// Successful clones on misses, including live cursors.
+        uint64_t readerClones;
+    };
+
+    /// Sample process-wide snapshot counters without resetting them.
+    static SnapshotStats snapshotStats();
+
     /**
-     * Open a snapshot.
+     * Open a snapshot. Calls may read a single snapshot concurrently using
+     * separate cursors. Drain calls and cursors before closing the snapshot,
+     * and close snapshots before their parent. On failure, *snap_out is null.
+     * Keep the previous latest snapshot open during capture to allow reuse.
      *
      * @param[out] snap_out
      *     Pointer to the snapshot instance as a result of this API call.

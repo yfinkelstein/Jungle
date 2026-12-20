@@ -197,6 +197,9 @@ struct SamplingParams {
 };
 
 struct DebugParams {
+    /// Fail an uncached capture at this one-based file index (zero disables).
+    size_t failSnapshotCaptureAt = 0;
+
     DebugParams()
         : compactionDelayUs(0)
         , compactionItrScanDelayUs(0)

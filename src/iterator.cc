@@ -63,7 +63,7 @@ Status Iterator::init(DB* dd,
                                    p->db->p->tableMgr,
                                    start_key,
                                    end_key );
-    if (s == Status::CHECKSUM_ERROR || s == Status::FILE_CORRUPTION) {
+    if (!s && s != Status::OUT_OF_RANGE && s != Status::TABLES_ARE_DISABLED) {
         // Intolerable error.
         DELETE(ctx_table->tableItr);
         DELETE(ctx_table);
@@ -139,6 +139,12 @@ Status Iterator::initSN(DB* db,
                                      p->db->p->tableMgr,
                                      min_seq,
                                      max_seq );
+    if (!s && s != Status::OUT_OF_RANGE && s != Status::TABLES_ARE_DISABLED) {
+        DELETE(ctx_table->tableItr);
+        DELETE(ctx_table);
+        close();
+        return s;
+    }
     if (s) s = ctx_table->tableItr->get(ctx_table->lastRec);
     if (s) {
         avl_node* ret =

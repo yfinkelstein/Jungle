@@ -86,18 +86,13 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
 {
     // Save current seq number status.
     Status s;
-    s = log_mgr->getAvailSeqRange(minSeqSnap, maxSeqSnap);
-    // No log yet.
-    if (!s) return s;
-
     if (snap_handle) {
+        // Log rotation or a later flush cannot advance a pinned cursor.
         assert(snap_handle->sn);
-        if (maxSeqSnap > snap_handle->sn->chkNum) {
-            maxSeqSnap = snap_handle->sn->chkNum;
-        }
-        if (minSeqSnap > snap_handle->sn->lastFlush) {
-            minSeqSnap = snap_handle->sn->lastFlush;
-        }
+        minSeqSnap = snap_handle->sn->lastFlush ? snap_handle->sn->lastFlush + 1 : 0;
+        maxSeqSnap = snap_handle->sn->chkNum;
+    } else {
+        EP( log_mgr->getAvailSeqRange(minSeqSnap, maxSeqSnap) );
     }
     if (valid_number(min_seq) && minSeqSnap < min_seq) minSeqSnap = min_seq;
     if (valid_number(max_seq) && max_seq < maxSeqSnap) maxSeqSnap = max_seq;
@@ -107,7 +102,7 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
     //   fetching `visibleSeqBarrier` should be done AFTER
     //   fetching max seq number (`getAvailSeqRange` above).
     uint64_t visible_seq_barrier = log_mgr->getVisibleSeqBarrier();
-    if ( visible_seq_barrier &&
+    if ( !snap_handle && visible_seq_barrier &&
          maxSeqSnap > visible_seq_barrier ) {
         maxSeqSnap = visible_seq_barrier;
     }
@@ -140,7 +135,8 @@ Status LogMgr::Iterator::initInternal(DB* snap_handle,
                 }
                 l_info->grab(true);
             }
-            addLogFileItr(l_info, lMgr->getDbConfig()->logSectionOnly);
+            // Use the pinned flush floor for sequence cursors in both modes.
+            addLogFileItr(l_info, true);
         }
         snapLogList = snap_handle->sn->logList;
     }

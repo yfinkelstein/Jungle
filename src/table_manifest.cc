@@ -423,6 +423,8 @@ Status TableManifest::storeTableStack(RwSerializer& ss,
 }
 
 Status TableManifest::extendLevel() {
+    std::lock_guard<std::mutex> guard(tableMgr->directoryLock);
+    tableMgr->latestDirectory.reset();
     size_t new_level = 0;
     {   std::lock_guard<std::mutex> l(levelsLock);
         new_level = levels.size();
@@ -470,6 +472,8 @@ Status TableManifest::addTableFile(size_t level,
                                    TableFile* t_file,
                                    bool allow_stacking)
 {
+    std::lock_guard<std::mutex> guard(tableMgr->directoryLock);
+    tableMgr->latestDirectory.reset();
     if (level >= levels.size()) return Status::INVALID_LEVEL;
 
     // New table corresponding to the number.
@@ -498,6 +502,8 @@ Status TableManifest::addTableFile(size_t level,
 Status TableManifest::removeTableFile(size_t level,
                                       TableInfo* table_to_remove)
 {
+    std::lock_guard<std::mutex> guard(tableMgr->directoryLock);
+    tableMgr->latestDirectory.reset();
     if (level >= levels.size()) return Status::INVALID_LEVEL;
 
     LevelInfo* cur_level = levels[level];

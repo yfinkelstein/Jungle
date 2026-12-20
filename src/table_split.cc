@@ -599,12 +599,18 @@ Status TableMgr::fixTable(const CompactOptions& options,
         if (tt != target_table) tt->done();
     }
 
+    /// Publish the repaired overlap flag with the next directory generation.
+    auto clear_overlap = [&] {
+        std::lock_guard<std::mutex> guard(directoryLock);
+        local_victim->prevTableSearchRequired = false;
+        latestDirectory.reset();
+    };
     TableFile::Iterator* itr = nullptr;
    try {
     assert(target_table);
     if (!target_table || target_table == local_victim) {
         // It should not happen anyway.
-        local_victim->prevTableSearchRequired = false;
+        clear_overlap();
         throw Status( Status::TABLE_NOT_FOUND );
     }
 
@@ -717,7 +723,7 @@ Status TableMgr::fixTable(const CompactOptions& options,
                                  _SCU32(-1), false);
 
     // There is no manifest change. Just remove the flag.
-    local_victim->prevTableSearchRequired = false;
+    clear_overlap();
 
     uint64_t elapsed_us = std::max( timer.getUs(), (uint64_t)1 );
     double write_rate = (double)total_count * 1000000 / elapsed_us;

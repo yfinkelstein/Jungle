@@ -86,16 +86,18 @@ struct TableInfo {
     }
 
     void grab() { refCount.fetch_add(1); }
+    /// Release the caller's reference. Only the final owner may access a
+    /// removed table after decrement, including for diagnostic logging.
     void done() {
         assert(refCount);
         // WARNING: Refer to the comment in `LogFileInfo::done()`.
         if (removed) {
             uint64_t count = refCount.fetch_sub(1);
-            SimpleLogger* temp = file->getLogger();
-            _log_info(temp, "removed level %zu file %zu "
-                      "ref count %zu -> %zu status %d",
-                      level, number, count, count-1, status.load() );
             if (count == 1) {
+                SimpleLogger* temp = file->getLogger();
+                _log_info(temp, "removed level %zu file %zu "
+                          "ref count %zu -> %zu status %d",
+                          level, number, count, count-1, status.load() );
                 // NOTE:
                 //   The same file can be shared by other `TableInfo`
                 //   (e.g., migrated to next level). We should remove
@@ -177,6 +179,11 @@ struct TableInfo {
 // Tables captured by a snapshot, grouped by level as in the manifest.
 // It is immutable once the snapshot is opened.
 struct SnapTableList {
+    /// Release sources before dropping file references, including partial opens.
+    ~SnapTableList();
+    /// Each pinned file incarnation has one image, even during migration.
+    std::unordered_map<const TableFile*, std::shared_ptr<TableFile::Snapshot>> images;
+
     struct Entry {
         Entry(TableInfo* _table)
             : table(_table)

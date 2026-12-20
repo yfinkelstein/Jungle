@@ -18,13 +18,307 @@ limitations under the License.
 
 #include "libjungle/jungle.h"
 
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <future>
 #include <map>
+#include <mutex>
 #include <set>
+#include <thread>
 #include <vector>
 
 #include <stdio.h>
 
 namespace snapshot_test {
+
+/** Stops one reader inside the table comparator while another reader uses the same snapshot. */
+class SnapshotReadGate {
+public:
+    /** Registers the calling reader as the only thread the comparator can stop. */
+    void arm() {
+        std::lock_guard<std::mutex> lock(mutex);
+        reader = std::this_thread::get_id();
+    }
+
+    /** Waits for the reader to enter a comparison, with a timeout for a missing table lookup. */
+    bool waitUntilBlocked() {
+        std::unique_lock<std::mutex> lock(mutex);
+        // Reads the comparator state while the condition variable holds the mutex.
+        auto entered = [this] { return blocked; };
+        return changed.wait_for(lock, std::chrono::seconds(5), entered);
+    }
+
+    /** Allows the stopped reader and any later comparisons on that reader to finish. */
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        released = true;
+        changed.notify_all();
+    }
+
+    /** Preserves binary key order and pauses only the registered reader until released. */
+    static int compare(void* a, size_t len_a, void* b, size_t len_b, void* context) {
+        auto& gate = *static_cast<SnapshotReadGate*>(context);
+        {
+            std::unique_lock<std::mutex> lock(gate.mutex);
+            if (gate.reader == std::this_thread::get_id()) {
+                gate.blocked = true;
+                gate.changed.notify_all();
+                // Reads the release state while the condition variable holds the mutex.
+                auto may_finish = [&gate] { return gate.released; };
+                gate.changed.wait(lock, may_finish);
+            }
+        }
+        const size_t common = std::min(len_a, len_b);
+        if (common) {
+            const int result = std::memcmp(a, b, common);
+            if (result) return result;
+        }
+        return (len_a > len_b) - (len_a < len_b);
+    }
+
+private:
+    /** Guards registration and both comparator transitions. */
+    std::mutex mutex;
+    /** Wakes the test when the comparator starts and the comparator when released. */
+    std::condition_variable changed;
+    /** Identifies the reader participating in the overlap test. */
+    std::thread::id reader;
+    /** Records that the registered reader entered its first comparison. */
+    bool blocked = false;
+    /** Lets comparisons on the registered reader finish for the rest of its lifetime. */
+    bool released = false;
+};
+
+/** Requires a metadata lookup to finish while a value lookup holds the same captured table open. */
+int concurrent_shared_snapshot_read_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+
+    SnapshotReadGate gate;
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    config.numL0Partitions = 1;
+    config.maxEntriesInLogFile = 4;
+    config.nextLevelExtension = false;
+    config.cmpFunc = SnapshotReadGate::compare;
+    config.cmpFuncParam = &gate;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(_set_keys(db, 0, 64, 1, "group_%04zu", "old_%04zu"));
+    CHK_Z(db->sync(false));
+    CHK_Z(db->flushLogs());
+
+    jungle::DB* snapshot = nullptr;
+    CHK_Z(db->openSnapshot(&snapshot));
+    const jungle::SizedBuf key("group_0001");
+
+    // Holds a value read inside the ForestDB key comparison on the flushed table.
+    auto value_reader = std::async(std::launch::async, [&] {
+        gate.arm();
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder free_value(value);
+        return snapshot->get(key, value).ok() && value.toString() == "old_0001";
+    });
+    const bool reached_table = gate.waitUntilBlocked();
+
+    // Reads the same record through separate reader state while the first read is paused.
+    auto metadata_reader = std::async(std::launch::async, [&] {
+        jungle::Record record;
+        jungle::Record::Holder free_record(record);
+        return snapshot->getRecordByKey(key, record, true).ok() &&
+               record.isIns() && record.kv.key == key && record.kv.value.empty();
+    });
+    const bool read_overlapped =
+        metadata_reader.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+    gate.release();
+    const bool value_correct = value_reader.get();
+    const bool metadata_correct = metadata_reader.get();
+
+    CHK_Z(jungle::DB::close(snapshot));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+
+    CHK_OK(reached_table);
+    CHK_OK(read_overlapped);
+    CHK_OK(value_correct);
+    CHK_OK(metadata_correct);
+    return 0;
+}
+
+/** Verifies captures with different log boundaries across later table replacement. */
+int snapshots_with_distinct_log_boundaries_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    config.numL0Partitions = 1;
+    config.maxEntriesInLogFile = 4;
+    config.nextLevelExtension = false;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(_set_keys(db, 0, 16, 1, "group_%04zu", "old_%04zu"));
+    CHK_Z(db->sync(false));
+    CHK_Z(db->flushLogs());
+
+    jungle::DB* first = nullptr;
+    CHK_Z(db->openSnapshot(&first));
+    jungle::Iterator retained_cursor;
+    CHK_Z(retained_cursor.init(first, jungle::SizedBuf("group_0000"),
+                              jungle::SizedBuf("group_0003")));
+    CHK_Z(db->set(jungle::KV("group_0000", "second")));
+    CHK_Z(db->del(jungle::SizedBuf("group_0001")));
+    jungle::DB* second = nullptr;
+    CHK_Z(db->openSnapshot(&second));
+
+    // Replace the live table while readers still hold both captured log boundaries.
+    CHK_Z(db->set(jungle::KV("group_0000", "third")));
+    CHK_Z(db->set(jungle::KV("group_0001", "reinserted")));
+    CHK_Z(db->sync(false));
+    CHK_Z(db->flushLogs());
+    CHK_Z(db->compactL0(jungle::CompactOptions(), 0));
+
+    // Reads a value through the given handle and compares its bytes to the expected input.
+    auto sees_value = [](jungle::DB* view, const char* key, const char* expected) {
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder free_value(value);
+        return view->get(jungle::SizedBuf(key), value).ok() && value.toString() == expected;
+    };
+    CHK_OK(sees_value(first, "group_0000", "old_0000"));
+    CHK_OK(sees_value(first, "group_0001", "old_0001"));
+    CHK_OK(sees_value(second, "group_0000", "second"));
+    CHK_OK(sees_value(second, "group_0002", "old_0002"));
+    CHK_OK(sees_value(db, "group_0000", "third"));
+    CHK_OK(sees_value(db, "group_0001", "reinserted"));
+    jungle::SizedBuf value;
+    jungle::SizedBuf::Holder free_value(value);
+    CHK_OK(second->get(jungle::SizedBuf("group_0001"), value) ==
+           jungle::Status::KEY_NOT_FOUND);
+
+    {
+        jungle::Record entry;
+        jungle::Record::Holder free_entry(entry);
+        CHK_Z(retained_cursor.get(entry));
+        CHK_EQ(std::string("old_0000"), entry.kv.value.toString());
+    }
+    CHK_Z(retained_cursor.next());
+    {
+        jungle::Record entry;
+        jungle::Record::Holder free_entry(entry);
+        CHK_Z(retained_cursor.get(entry));
+        CHK_EQ(std::string("old_0001"), entry.kv.value.toString());
+    }
+    CHK_Z(retained_cursor.close());
+
+    bool nested_read_correct = false;
+    // Enters another lookup on the same snapshot from an active table reader.
+    auto read_from_prefix = [&](const jungle::SearchCbParams& params) {
+        nested_read_correct = params.rec.kv.value.toString() == "old_0003" &&
+                              sees_value(first, "group_0002", "old_0002");
+        return jungle::SearchCbDecision::STOP;
+    };
+    CHK_Z(first->getRecordsByPrefix(jungle::SizedBuf("group_0003"), read_from_prefix));
+    CHK_OK(nested_read_correct);
+
+    CHK_Z(jungle::DB::close(second));
+    CHK_Z(jungle::DB::close(first));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+/** Checks partial capture cleanup and verifies that log-only refreshes borrow existing table images. */
+int snapshot_capture_retry_and_reuse_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    config.numL0Partitions = 3;
+    config.maxEntriesInLogFile = 4;
+    config.nextLevelExtension = false;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(_set_keys(db, 0, 32, 1, "group_%04zu", "old_%04zu"));
+    CHK_Z(db->sync(false));
+    CHK_Z(db->flushLogs());
+
+    jungle::DebugParams debug;
+    debug.failSnapshotCaptureAt = 2;
+    jungle::DB::setDebugParams(debug);
+    jungle::DB* failed = nullptr;
+    const jungle::Status capture_error = db->openSnapshot(&failed);
+    jungle::DB::setDebugParams(jungle::DebugParams());
+    CHK_OK(capture_error == jungle::Status::FDB_OPEN_KVS_FAIL);
+    CHK_OK(failed == nullptr);
+
+    jungle::DB* first = nullptr;
+    CHK_Z(db->openSnapshot(&first));
+    const jungle::SizedBuf unchanged_key("group_0001");
+    {
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder free_value(value);
+        CHK_Z(first->get(unchanged_key, value));
+        CHK_EQ(std::string("old_0001"), value.toString());
+    }
+    const auto before_refresh = jungle::DB::snapshotStats();
+    CHK_Z(db->set(jungle::KV("group_0000", "second")));
+    jungle::DB* second = nullptr;
+    CHK_Z(db->openSnapshot(&second));
+    const auto refreshed = jungle::DB::snapshotStats();
+    CHK_EQ(before_refresh.directoryBuilds, refreshed.directoryBuilds);
+    CHK_EQ(before_refresh.directoryHits + 1, refreshed.directoryHits);
+
+    {
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder free_value(value);
+        CHK_Z(second->get(unchanged_key, value));
+        CHK_EQ(std::string("old_0001"), value.toString());
+    }
+    const auto reread = jungle::DB::snapshotStats();
+    CHK_EQ(refreshed.readerClones, reread.readerClones);
+    CHK_EQ(refreshed.readerHits + 1, reread.readerHits);
+
+    // Checks the newest matching record selected from each view's captured log and tables.
+    auto prefix_value = [](jungle::DB* view, const char* expected) {
+        bool found = false;
+        // Stops after capturing the newest matching record.
+        auto check_record = [&](const jungle::SearchCbParams& params) {
+            found = params.rec.kv.value.toString() == expected;
+            return jungle::SearchCbDecision::STOP;
+        };
+        return view->getRecordsByPrefix(jungle::SizedBuf("group_0000"), check_record).ok() &&
+               found;
+    };
+    CHK_OK(prefix_value(first, "old_0000"));
+    CHK_OK(prefix_value(second, "second"));
+
+    CHK_Z(jungle::DB::close(second));
+    CHK_Z(jungle::DB::close(first));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
 
 int checkpoint_basic_test() {
     std::string filename;
@@ -1518,6 +1812,9 @@ using namespace snapshot_test;
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
+    ts.doTest("concurrent readers of one snapshot", concurrent_shared_snapshot_read_test);
+    ts.doTest("snapshots with distinct log boundaries", snapshots_with_distinct_log_boundaries_test);
+    ts.doTest("snapshot capture retry and reuse", snapshot_capture_retry_and_reuse_test);
     //ts.options.printTestMessage = true;
     ts.doTest("checkpoint basic test", checkpoint_basic_test);
     ts.doTest("checkpoint marker test", checkpoint_marker_test);

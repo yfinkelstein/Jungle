@@ -40,10 +40,11 @@ TableMgr::Iterator::~Iterator() {
 Status TableMgr::Iterator::addTableItr(DB* snap_handle, TableInfo* t_info) {
     // Open iterator.
     TableFile::Iterator* t_itr = new TableFile::Iterator();
+    Status s;
     if (type == BY_SEQ) {
-        t_itr->initSN(snap_handle, t_info->file, minSeqSnap, maxSeqSnap);
+        s = t_itr->initSN(snap_handle, t_info->file, minSeqSnap, maxSeqSnap);
     } else if (type == BY_KEY) {
-        t_itr->init(snap_handle, t_info->file, startKey, endKey);
+        s = t_itr->init(snap_handle, t_info->file, startKey, endKey);
     }
 
     ItrItem* ctx = new ItrItem();
@@ -52,7 +53,10 @@ Status TableMgr::Iterator::addTableItr(DB* snap_handle, TableInfo* t_info) {
     tables[t_info->level].push_back(ctx);
 
     // If this iterator is out-of-range, `lastRec` will be empty.
-    Status s = t_itr->get(ctx->lastRec);
+    // Register even failed cursors so close() releases all acquired references.
+    if (s == Status::OUT_OF_RANGE || s == Status::KEY_NOT_FOUND) return Status();
+    if (!s) return s;
+    s = t_itr->get(ctx->lastRec);
     if (s) {
         // Insert available iterator only.
         avl_cmp_func* cmp_func = (type == BY_SEQ)
@@ -143,7 +147,7 @@ Status TableMgr::Iterator::initInternal(DB* snap_handle,
                 if (failed.ok() && !s.ok()) failed = s;
             }
         }
-        snapTableList = snap_handle->sn->tableList;
+        snapTableList = snap_handle->sn->tableList.get();
 
         if (!failed.ok()) {
             TC(failed);

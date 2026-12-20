@@ -258,7 +258,6 @@ Status DB::close(DB* db) {
         _log_trace(db->p->myLog, "close snapshot %p", db);
         // This is a snapshot handle.
         db->p->logMgr->closeSnapshot(db);
-        db->p->tableMgr->closeSnapshot(db);
         delete db;
         return Status();
     }
@@ -281,6 +280,8 @@ Status DB::close(DB* db) {
 Status DB::openSnapshot(DB** snap_out,
                         const uint64_t checkpoint)
 {
+    if (!snap_out) return Status::INVALID_PARAMETERS;
+    *snap_out = nullptr;
     Status s;
     EP( p->checkHandleValidity() );
 
@@ -301,16 +302,23 @@ Status DB::openSnapshot(DB** snap_out,
     } else {
         // If 0, take the latest snapshot.
         // NOTE: Should tolerate error for empty DB.
-        p->logMgr->getMaxSeqNum(chk_local);
+        s = p->logMgr->getMaxSeqNum(chk_local);
+        if (!s && s != Status::LOG_NOT_EXIST) return s;
     }
     uint64_t last_flush_seq = 0;
-    p->logMgr->getLastFlushedSeqNum(last_flush_seq);
+    s = p->logMgr->getLastFlushedSeqNum(last_flush_seq);
+    if (!s && s != Status::INVALID_SEQNUM) return s;
 
     DB* snap = new DB(this, last_flush_seq, chk_local);
 
-    p->logMgr->openSnapshot(snap, chk_local, snap->sn->logList);
-    // Maybe need same parameter to logList above.
-    p->tableMgr->openSnapshot(snap, chk_local, snap->sn->tableList);
+    s = p->logMgr->openSnapshot(snap, chk_local, snap->sn->logList);
+    if (s) {
+        s = p->tableMgr->openSnapshot(checkpoint, snap->sn->tableList);
+    }
+    if (!s) {
+        DB::close(snap);
+        return s;
+    }
     *snap_out = snap;
 
     return Status();
@@ -319,19 +327,29 @@ Status DB::openSnapshot(DB** snap_out,
 Status DB::cloneManifest(const std::string& target_path,
                          DB** snap_out)
 {
+    if (!snap_out) return Status::INVALID_PARAMETERS;
+    *snap_out = nullptr;
     Status s;
     EP( p->checkHandleValidity() );
 
     uint64_t chk_local = 0;
-    p->logMgr->getMaxSeqNum(chk_local);
+    s = p->logMgr->getMaxSeqNum(chk_local);
+    if (!s && s != Status::LOG_NOT_EXIST) return s;
 
     uint64_t last_flush_seq = 0;
-    p->logMgr->getLastFlushedSeqNum(last_flush_seq);
+    s = p->logMgr->getLastFlushedSeqNum(last_flush_seq);
+    if (!s && s != Status::INVALID_SEQNUM) return s;
 
     DB* snap = new DB(this, last_flush_seq, chk_local);
 
-    p->logMgr->cloneManifest(snap, chk_local, target_path, snap->sn->logList);
-    p->tableMgr->cloneManifest(snap, chk_local, target_path, snap->sn->tableList);
+    s = p->logMgr->cloneManifest(snap, chk_local, target_path, snap->sn->logList);
+    if (s) {
+        s = p->tableMgr->cloneManifest(target_path, snap->sn->tableList);
+    }
+    if (!s) {
+        DB::close(snap);
+        return s;
+    }
     *snap_out = snap;
 
     return s;
@@ -852,10 +870,8 @@ Status DB::getRecordsByPrefix(const SizedBuf& prefix,
         return cb_func(params);
     };
 
-    Record rec_local;
-    uint64_t chknum = (sn)?(sn->chkNum):(NOT_INITIALIZED);
-    std::list<LogFileInfo*>* l_list = (sn)?(sn->logList):(nullptr);
-    s = p->logMgr->getPrefix(chknum, l_list, prefix, cb_wrapper);
+    DB* snap_handle = sn ? this : nullptr;
+    s = p->logMgr->getPrefix(snap_handle, prefix, cb_wrapper);
     if (s == Status::OPERATION_STOPPED) {
         // User wants to stop, return OK.
         return Status::OK;
@@ -865,7 +881,6 @@ Status DB::getRecordsByPrefix(const SizedBuf& prefix,
     }
 
     // Key not found or user wants to continue, search tables.
-    DB* snap_handle = (this->sn)?(this):(nullptr);
     s = p->tableMgr->getPrefix(snap_handle, prefix, cb_wrapper);
     if ( !s.ok() &&
          s != Status::OPERATION_STOPPED &&

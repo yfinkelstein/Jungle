@@ -249,18 +249,7 @@ TableFile::TableFile(const TableMgr* table_mgr)
 {}
 
 TableFile::~TableFile() {
-    assert(snapHandles.size() == 0);
-    {   std::lock_guard<std::mutex> l(latestSnapshotLock);
-        for (Snapshot*& cur_snp: latestSnapshot) {
-            // Remaining snapshot's reference counter should be 1,
-            // which is referred to by this file.
-            // Note that all iterators derived from this file
-            // should be closed before calling this destructor.
-            assert(cur_snp->refCount == 1);
-            fdb_kvs_close(cur_snp->fdbSnap);
-            delete cur_snp;
-        }
-    }
+    latestSnapshot.reset();
     if (writer) {
         DELETE(writer);
     }
@@ -403,9 +392,7 @@ Status TableFile::create(size_t level,
 
     // Initial commit.
     EP( writer->commit() );
-    updateSnapshot();
-
-    return Status();
+    return updateSnapshot();
 }
 
 Status TableFile::load(size_t level,
@@ -440,9 +427,7 @@ Status TableFile::load(size_t level,
     initBooster(level, db_config);
 
     // Pre-load snapshot.
-    updateSnapshot();
-
-    return Status();
+    return updateSnapshot();
 }
 
 Status TableFile::loadBloomFilter(const std::string& filename,
@@ -544,12 +529,16 @@ Status TableFile::changeOptions(const TableFileOptions& new_opt) {
     return Status();
 }
 
-Status TableFile::openSnapshot(DB* snap_handle,
-                               const uint64_t checkpoint)
+/// Capture while the manager protects the routing directory from publication.
+Status TableFile::capture(uint64_t checkpoint, std::shared_ptr<Snapshot>& image)
 {
-    Status s;
+    if (!checkpoint) {
+        image = latestSnapshot;
+        return image ? Status() : Status(Status::SNAPSHOT_NOT_FOUND);
+    }
     uint64_t snap_seqnum = 0;
     bool clone_from_latest = false;
+    bool found_marker = false;
 
     {   mGuard l(chkMapLock);
         auto entry = chkMap.find(checkpoint);
@@ -568,6 +557,7 @@ Status TableFile::openSnapshot(DB* snap_handle,
                 while (entry != chkMap.end()) {
                     if (entry->first <= checkpoint) {
                         snap_seqnum = entry->second;
+                        found_marker = true;
                     }
                     entry++;
                 }
@@ -575,47 +565,95 @@ Status TableFile::openSnapshot(DB* snap_handle,
         } else {
             // Exact match exists.
             snap_seqnum = entry->second;
+            found_marker = true;
         }
     }
-    if (!clone_from_latest && !snap_seqnum) return Status::INVALID_CHECKPOINT;
-
-    fdb_status fs;
-    fdb_kvs_handle* fdbSnap = nullptr;
-
-    if (clone_from_latest) {
-        // Clone snapshot from the latest one.
-        Snapshot* snp = nullptr;
-        leaseSnapshot(snp);
-        fs = fdb_snapshot_open(snp->fdbSnap, &fdbSnap, snp->fdbSeqnum);
-        returnSnapshot(snp);
-
-    } else {
-        // Otherwise: open snapshot based on seq number.
-        FdbHandleGuard g(this, getIdleHandle());
-        fdb_kvs_handle* kvs_db = g.handle->db;
-        fs = fdb_snapshot_open(kvs_db, &fdbSnap, snap_seqnum);
+    if (clone_from_latest) return capture(0, image);
+    if (!found_marker) return Status::INVALID_CHECKPOINT;
+    if (!snap_seqnum) {
+        // A checkpoint before the first write to this partition has no roots.
+        // Never pass zero to an already populated live handle.
+        image = std::make_shared<Snapshot>(nullptr, 0);
+        return Status();
     }
-    if (fs != FDB_RESULT_SUCCESS) return Status::FDB_OPEN_KVS_FAIL;
-
-    {   mGuard l(snapHandlesLock);
-        snapHandles.insert( std::make_pair(snap_handle, fdbSnap) );
+    FdbHandleGuard g(this, getIdleHandle());
+    fdb_kvs_handle* source = nullptr;
+    if (fdb_snapshot_open(g.handle->db, &source, snap_seqnum) != FDB_RESULT_SUCCESS) {
+        return Status::FDB_OPEN_KVS_FAIL;
     }
+    image = std::make_shared<Snapshot>(source, snap_seqnum);
     return Status();
 }
 
-Status TableFile::closeSnapshot(DB* snap_handle) {
-    Status s;
-    fdb_kvs_handle* fdb_snap = nullptr;
-    {   mGuard l(snapHandlesLock);
-        auto entry = snapHandles.find(snap_handle);
-        if (entry == snapHandles.end()) return Status::INVALID_SNAPSHOT;
-        fdb_snap = entry->second;
-        snapHandles.erase(entry);
-    }
+/// Total idle clones across images. Active readers never wait on this budget.
+static std::atomic<size_t> idleReaders{0};
 
-    fdb_status fs = fdb_kvs_close(fdb_snap);
-    if (fs != FDB_RESULT_SUCCESS) return Status::FDB_CLOSE_FAIL;
+/// No borrower remains once the last image owner releases its reference.
+TableFile::Snapshot::~Snapshot() {
+    while (count) {
+        fdb_kvs_close(idle[--count]);
+        --idleReaders;
+    }
+    if (fdbSnap) fdb_kvs_close(fdbSnap);
+}
+
+/// Serialize clone creation, never the traversal or user callback.
+Status TableFile::Snapshot::borrow(fdb_kvs_handle*& reader) {
+    if (!fdbSnap) return Status::KEY_NOT_FOUND;
+    std::lock_guard<std::mutex> guard(lock);
+    if (count) {
+        TableMgr::readerHits.fetch_add(1, std::memory_order_relaxed);
+        reader = idle[--count];
+        --idleReaders;
+        return Status();
+    }
+    fdb_kvs_handle* clone = nullptr;
+    if (fdb_snapshot_open(fdbSnap, &clone, fdbSeqnum) != FDB_RESULT_SUCCESS) {
+        return Status::FDB_OPEN_KVS_FAIL;
+    }
+    TableMgr::readerClones.fetch_add(1, std::memory_order_relaxed);
+    reader = clone;
     return Status();
+}
+
+/// Keep at most four idle handles per image and 256 per process.
+void TableFile::Snapshot::release(fdb_kvs_handle* reader) {
+    {
+        std::lock_guard<std::mutex> guard(lock);
+        if (count < 4) {
+            if (idleReaders.fetch_add(1) < 256) {
+                idle[count++] = reader;
+                return;
+            }
+            --idleReaders;
+        }
+    }
+    fdb_kvs_close(reader);
+}
+
+/// Resolve by pinned file identity without sampling the live table for snapshots.
+Status TableFile::Reader::acquire(const TableFile* file, DB* snap) {
+    reset();
+    if (snap) {
+        const SnapTableList* directory = nullptr;
+        Status s = file->tableMgr->getSnapTableList(snap, directory);
+        if (!s) return s;
+        auto it = directory->images.find(file);
+        if (it == directory->images.end()) return Status::SNAPSHOT_NOT_FOUND;
+        image = it->second;
+    } else {
+        std::lock_guard<std::mutex> guard(file->latestSnapshotLock);
+        image = file->latestSnapshot;
+    }
+    if (!image) return Status::SNAPSHOT_NOT_FOUND;
+    return image->borrow(handle);
+}
+
+/// Idempotently release any borrowed reader before dropping the image.
+void TableFile::Reader::reset() {
+    if (handle) image->release(handle);
+    handle = nullptr;
+    image.reset();
 }
 
 void TableFile::addCheckpoint(uint64_t chk, uint64_t commit_seqnum) {
@@ -1008,10 +1046,9 @@ Status TableFile::setBatch(std::list<Record*>& batch,
 
     if (!bulk_load_mode) {
         // Commit and update index node (not in bulk load mode).
-        writer->commit();
-
-        // Pre-load & keep the snapshot of latest table file data.
-        updateSnapshot();
+        Status s;
+        EP( writer->commit() );
+        EP( updateSnapshot() );
     }
 
     SimpleLogger::Levels ll = SimpleLogger::INFO;
@@ -1085,7 +1122,7 @@ Status TableFile::get(DB* snap_handle,
     SizedBuf data_to_hash = get_data_to_hash(db_config, rec_io.kv.key, false);
 
     // Search bloom filter first if exists.
-    if ( bfByKey &&
+    if ( !snap_handle && bfByKey &&
          db_config->useBloomFilterForGet &&
          !bfByKey->check(data_to_hash.data, data_to_hash.size) ) {
         return Status::KEY_NOT_FOUND;
@@ -1102,12 +1139,10 @@ Status TableFile::get(DB* snap_handle,
 
     if (snap_handle) {
         // Snapshot (does not use booster).
-        fdb_kvs_handle* kvs_db = nullptr;
-        {   mGuard l(snapHandlesLock);
-            auto entry = snapHandles.find(snap_handle);
-            if (entry == snapHandles.end()) return Status::SNAPSHOT_NOT_FOUND;
-            kvs_db = entry->second;
-        }
+        Reader reader;
+        Status lease = reader.acquire(this, snap_handle);
+        if (!lease) return lease;
+        fdb_kvs_handle* kvs_db = reader.handle;
 
         if (meta_only) {
             fs = fdb_get_metaonly(kvs_db, doc);
@@ -1238,12 +1273,10 @@ Status TableFile::getNearest(DB* snap_handle,
 
     if (snap_handle) {
         // Snapshot (does not use booster).
-        fdb_kvs_handle* kvs_db = nullptr;
-        {   mGuard l(snapHandlesLock);
-            auto entry = snapHandles.find(snap_handle);
-            if (entry == snapHandles.end()) return Status::SNAPSHOT_NOT_FOUND;
-            kvs_db = entry->second;
-        }
+        Reader reader;
+        Status lease = reader.acquire(this, snap_handle);
+        if (!lease) return lease;
+        fdb_kvs_handle* kvs_db = reader.handle;
 
         if (meta_only) {
             // FIXME.
@@ -1376,12 +1409,12 @@ Status TableFile::getPrefix(DB* snap_handle,
     };
 
     FdbHandleGuard g(this, snap_handle ? nullptr: getIdleHandle());
+    Reader reader;
     fdb_kvs_handle* kvs_db = nullptr;
     if (snap_handle) {
-        mGuard l(snapHandlesLock);
-        auto entry = snapHandles.find(snap_handle);
-        if (entry == snapHandles.end()) return Status::SNAPSHOT_NOT_FOUND;
-        kvs_db = entry->second;
+        Status lease = reader.acquire(this, snap_handle);
+        if (!lease) return lease;
+        kvs_db = reader.handle;
     } else {
         kvs_db = g.handle->db;
     }
@@ -1478,12 +1511,12 @@ Status TableFile::traverseIndex(DB* snap_handle,
                                 IndexTraversalCbFunc cb_func)
 {
     FdbHandleGuard g(this, snap_handle ? nullptr: getIdleHandle());
+    Reader reader;
     fdb_kvs_handle* kvs_db = nullptr;
     if (snap_handle) {
-        mGuard l(snapHandlesLock);
-        auto entry = snapHandles.find(snap_handle);
-        if (entry == snapHandles.end()) return Status::SNAPSHOT_NOT_FOUND;
-        kvs_db = entry->second;
+        Status lease = reader.acquire(this, snap_handle);
+        if (!lease) return lease;
+        kvs_db = reader.handle;
     } else {
         kvs_db = g.handle->db;
     }
@@ -1552,12 +1585,10 @@ Status TableFile::getByOffset(DB* snap_handle,
 
     if (snap_handle) {
         // Snapshot (does not use booster).
-        fdb_kvs_handle* kvs_db = nullptr;
-        {   mGuard l(snapHandlesLock);
-            auto entry = snapHandles.find(snap_handle);
-            if (entry == snapHandles.end()) return Status::SNAPSHOT_NOT_FOUND;
-            kvs_db = entry->second;
-        }
+        Reader reader;
+        Status lease = reader.acquire(this, snap_handle);
+        if (!lease) return lease;
+        fdb_kvs_handle* kvs_db = reader.handle;
 
         fs = fdb_get_byoffset_raw(kvs_db, &doc_by_offset);
 
@@ -1812,90 +1843,26 @@ Status TableFile::getMinKey(SizedBuf& min_key_out) {
  }
 }
 
+/// Replace the committed image and invalidate routing in the same critical section.
 Status TableFile::updateSnapshot() {
-    fdb_seqnum_t snap_seqnum = 0;
-    getLatestSnapMarker(snap_seqnum);
-
+    fdb_seqnum_t marker = 0;
+    Status s = getLatestSnapMarker(marker);
     FdbHandleGuard g(this, getIdleHandle());
-    fdb_kvs_handle* kvs_db = g.handle->db;
-    fdb_kvs_handle* snap_handle = nullptr;
-    fdb_status fs = fdb_snapshot_open(kvs_db, &snap_handle, snap_seqnum);
-    if (fs != FDB_RESULT_SUCCESS) return Status::FDB_OPEN_KVS_FAIL;
-
-    Snapshot* new_snp = new Snapshot(this, snap_handle, snap_seqnum);
-
-    std::list<Snapshot*> stale_snps;
-    {   std::lock_guard<std::mutex> l(latestSnapshotLock);
-        auto entry = latestSnapshot.begin();
-
-        // Decrease the reference count of the previously latest one.
-        if (entry != latestSnapshot.end()) {
-            Snapshot*& latest_snp = *entry;
-            latest_snp->refCount--;
-        }
-
-        while (entry != latestSnapshot.end()) {
-            Snapshot*& cur_snp = *entry;
-            if (!cur_snp->refCount) {
-                stale_snps.push_back(cur_snp);
-                entry = latestSnapshot.erase(entry);
-            } else {
-                entry++;
-            }
-        }
-        latestSnapshot.push_front(new_snp);
+    fdb_kvs_handle* source = nullptr;
+    std::shared_ptr<Snapshot> next;
+    if (s && fdb_snapshot_open(g.handle->db, &source, marker) == FDB_RESULT_SUCCESS) {
+        next = std::make_shared<Snapshot>(source, marker);
+    } else if (s) {
+        s = Status::FDB_OPEN_KVS_FAIL;
     }
-
-    // Close all stale snapshots (refCount == 0).
-    for (Snapshot*& cur_snp: stale_snps) {
-        _log_trace(myLog, "delete snapshot %p refcount %zu",
-                   cur_snp, cur_snp->refCount);
-        fdb_kvs_close(cur_snp->fdbSnap);
-        delete cur_snp;
+    {
+        // A failed refresh must never silently serve stale roots to a new capture.
+        std::lock_guard<std::mutex> guard(tableMgr->directoryLock);
+        std::lock_guard<std::mutex> lock(latestSnapshotLock);
+        latestSnapshot.swap(next);
+        tableMgr->latestDirectory.reset();
     }
-    return Status();
-}
-
-Status TableFile::leaseSnapshot(TableFile::Snapshot*& snp_out) {
-    std::lock_guard<std::mutex> l(latestSnapshotLock);
-    auto entry = latestSnapshot.begin();
-    assert(entry != latestSnapshot.end());
-    Snapshot* snp = *entry;
-    snp->refCount++;
-    _log_trace(myLog, "lease snapshot %p refcount %zu",
-               snp, snp->refCount);
-    snp_out = snp;
-
-    return Status();
-}
-
-Status TableFile::returnSnapshot(TableFile::Snapshot* snapshot) {
-    std::list<Snapshot*> stale_snps;
-    {   std::lock_guard<std::mutex> l(latestSnapshotLock);
-        snapshot->refCount--;
-        _log_trace(myLog, "return snapshot %p refcount %zu",
-                   snapshot, snapshot->refCount);
-        auto entry = latestSnapshot.begin();
-        while (entry != latestSnapshot.end()) {
-            Snapshot*& cur_snp = *entry;
-            if (!cur_snp->refCount) {
-                stale_snps.push_back(cur_snp);
-                entry = latestSnapshot.erase(entry);
-            } else {
-                entry++;
-            }
-        }
-    }
-
-    // Close all stale snapshots (refCount == 0).
-    for (Snapshot*& cur_snp: stale_snps) {
-        _log_trace(myLog, "delete snapshot %p refcount %zu",
-                   cur_snp, cur_snp->refCount);
-        fdb_kvs_close(cur_snp->fdbSnap);
-        delete cur_snp;
-    }
-    return Status();
+    return s;
 }
 
 } // namespace jungle
-

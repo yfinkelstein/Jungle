@@ -177,7 +177,8 @@ public:
     uint64_t lastFlush;
     uint64_t chkNum;
     std::list<LogFileInfo*>* logList;
-    SnapTableList* tableList;
+    /// Shared immutable routing and images, independent of this log boundary.
+    std::shared_ptr<SnapTableList> tableList;
 };
 
 class DBGroup::DBGroupInternal {

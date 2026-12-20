@@ -24,8 +24,6 @@ namespace jungle {
 
 TableFile::Iterator::Iterator()
     : tFile(nullptr)
-    , tFileSnap(nullptr)
-    , fdbSnap(nullptr)
     , fdbItr(nullptr)
     , minSeq(NOT_INITIALIZED)
     , maxSeq(NOT_INITIALIZED)
@@ -49,39 +47,8 @@ Status TableFile::Iterator::init(DB* snap_handle,
     fdb_status fs;
     Status s;
 
-    // Get last snap marker.
-    fdb_kvs_handle* fdb_snap = nullptr;
-
-    if (snap_handle) {
-        // Snapshot.
-        mGuard l(t_file->snapHandlesLock);
-        auto entry = t_file->snapHandles.find(snap_handle);
-        if (entry == t_file->snapHandles.end()) return Status::SNAPSHOT_NOT_FOUND;
-
-        fdb_kvs_handle* snap_src = entry->second;
-        fdb_seqnum_t snap_seqnum = 0;
-        fs = fdb_get_kvs_seqnum(snap_src, &snap_seqnum);
-        if (fs != FDB_RESULT_SUCCESS) return Status::INVALID_SNAPSHOT;
-
-        fs = fdb_snapshot_open( snap_src,
-                                &fdbSnap,
-                                snap_seqnum );
-        if (fs != FDB_RESULT_SUCCESS) return Status::FDB_OPEN_KVS_FAIL;
-
-        fdb_snap = fdbSnap;
-
-    } else {
-        // Normal, use latest snapshot.
-        tFile->leaseSnapshot(tFileSnap);
-        fs = fdb_snapshot_open( tFileSnap->fdbSnap,
-                                &fdbSnap,
-                                tFileSnap->fdbSeqnum );
-        if (fs != FDB_RESULT_SUCCESS) return Status::FDB_OPEN_KVS_FAIL;
-
-        fdb_snap = fdbSnap;
-    }
-
-    // if (valid_number(chk) && snap_seqnum > chk) snap_seqnum = chk;
+    EP( reader.acquire(tFile, snap_handle) );
+    fdb_kvs_handle* fdb_snap = reader.handle;
 
     fs = fdb_iterator_init(fdb_snap, &fdbItr,
                            start_key.data, start_key.size,
@@ -103,39 +70,9 @@ Status TableFile::Iterator::initSN(DB* snap_handle,
     fdb_status fs;
     Status s;
 
-    // Get last snap marker.
-    fdb_seqnum_t snap_seqnum = 0;
-    fdb_kvs_handle* fdb_snap = nullptr;
-
-    if (snap_handle) {
-        // Snapshot.
-        mGuard l(t_file->snapHandlesLock);
-        auto entry = t_file->snapHandles.find(snap_handle);
-        if (entry == t_file->snapHandles.end()) return Status::SNAPSHOT_NOT_FOUND;
-
-        fdb_kvs_handle* snap_src = entry->second;
-        fs = fdb_get_kvs_seqnum(snap_src, &snap_seqnum);
-        if (fs != FDB_RESULT_SUCCESS) return Status::INVALID_SNAPSHOT;
-
-        fs = fdb_snapshot_open( snap_src,
-                                &fdbSnap,
-                                snap_seqnum );
-        if (fs != FDB_RESULT_SUCCESS) return Status::FDB_OPEN_KVS_FAIL;
-
-        fdb_snap = fdbSnap;
-
-    } else {
-        // Normal, use latest snapshot.
-        tFile->leaseSnapshot(tFileSnap);
-        fs = fdb_snapshot_open( tFileSnap->fdbSnap,
-                                &fdbSnap,
-                                tFileSnap->fdbSeqnum );
-        if (fs != FDB_RESULT_SUCCESS) return Status::FDB_OPEN_KVS_FAIL;
-
-        fdb_snap = fdbSnap;
-    }
-
-    // if (valid_number(chk) && snap_seqnum > chk) snap_seqnum = chk;
+    EP( reader.acquire(tFile, snap_handle) );
+    fdb_kvs_handle* fdb_snap = reader.handle;
+    fdb_seqnum_t snap_seqnum = reader.image->fdbSeqnum;
 
     if (valid_number(min_seq)) {
         minSeq = min_seq;
@@ -154,6 +91,7 @@ Status TableFile::Iterator::initSN(DB* snap_handle,
         maxSeq = 0;
     }
 
+    if (maxSeq && minSeq > maxSeq) return Status::OUT_OF_RANGE;
     fs = fdb_iterator_sequence_init(fdb_snap, &fdbItr,
                                     minSeq, maxSeq,
                                     FDB_ITR_NO_DELETES);
@@ -382,14 +320,7 @@ Status TableFile::Iterator::close() {
         fdb_iterator_close(fdbItr);
         fdbItr = nullptr;
     }
-    if (fdbSnap) {
-        fdb_kvs_close(fdbSnap);
-        fdbSnap = nullptr;
-    }
-    if (tFileSnap) {
-        tFile->returnSnapshot(tFileSnap);
-        tFileSnap = nullptr;
-    }
+    reader.reset();
     return Status();
 }
 

@@ -409,7 +409,12 @@ Status LogMgr::openSnapshot(DB* snap_handle,
 
     // Get log file numbers.
     EP( mani->getMinLogFileNum(l_num_min) );
-    EP( mani->getLogFileNumBySeq(checkpoint, l_num_max) );
+    s = mani->getLogFileNumBySeq(checkpoint, l_num_max);
+    // A retained historical checkpoint may be wholly below the first
+    // remaining log. Its table markers supply the entire snapshot.
+    if (s == Status::LOG_FILE_NOT_FOUND && !getDbConfig()->logSectionOnly &&
+        checkpoint <= snap_handle->sn->lastFlush) break;
+    if (!s) return s;
 
     bool log_store_mode = getDbConfig()->logSectionOnly;
     bool retry_init = false;
@@ -440,6 +445,7 @@ Status LogMgr::openSnapshot(DB* snap_handle,
                 }
             }
 
+            l_list->clear();
             retry_init = true;
             break;
         }
@@ -1182,9 +1188,8 @@ Status LogMgr::getPrefix(const uint64_t chk,
 }
 
 #else
-// Iterator based implementation, which provides snapshot and key ordering.
-Status LogMgr::getPrefix(const uint64_t chk,
-                         std::list<LogFileInfo*>* l_list,
+/// Restrict the prefix iterator to the caller's pinned logs and sequence range.
+Status LogMgr::getPrefix(DB* snap_handle,
                          const SizedBuf& prefix,
                          SearchCbFunc cb_func)
 {
@@ -1214,7 +1219,7 @@ Status LogMgr::getPrefix(const uint64_t chk,
     };
 
     // Create an iterator, starting from prefix.
-    s = itr.init(nullptr, this, prefix, end_key);
+    s = itr.init(snap_handle, this, prefix, end_key);
     do {
         Record rec;
         s = itr.get(rec);

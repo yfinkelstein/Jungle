@@ -105,6 +105,8 @@ class TableMgr {
     friend class builder::Builder;
     friend class checker::Checker;
     friend class Compactor;
+    friend class TableFile;
+    friend class TableManifest;
     friend class TableLockHolder;
     friend class LevelLockHolder;
     friend class CmdHandler;
@@ -133,6 +135,15 @@ private:
     };
 
 public:
+    /// Process-wide counts for diagnostic sampling via DB::snapshotStats.
+    static std::atomic<uint64_t> directoryHits;
+    /// Directory rebuild attempts, including failed captures.
+    static std::atomic<uint64_t> directoryBuilds;
+    /// Successful reader reuse across all table files.
+    static std::atomic<uint64_t> readerHits;
+    /// Successful reader creation across all table files.
+    static std::atomic<uint64_t> readerClones;
+
     TableMgr(DB* parent_db);
 
     ~TableMgr();
@@ -167,15 +178,13 @@ public:
 
     Status shutdown();
 
-    Status cloneManifest(DB* snap_handle,
-                         const uint64_t checkpoint,
-                         const std::string& dst_path,
-                         SnapTableList*& table_list_out);
+    /// Keep all table files referenced by the cloned manifest alive.
+    Status cloneManifest(const std::string& dst_path,
+                         std::shared_ptr<SnapTableList>& table_list_out);
 
-    Status openSnapshot(DB* snap_handle,
-                        const uint64_t checkpoint,
-                        SnapTableList*& table_list_out);
-    Status closeSnapshot(DB* snap_handle);
+    /// Pin the current directory for zero or capture the historical checkpoint.
+    Status openSnapshot(const uint64_t checkpoint,
+                        std::shared_ptr<SnapTableList>& table_list_out);
 
     Status setBatch(std::list<Record*>& batch,
                     std::list<uint64_t>& checkpoints,
@@ -514,13 +523,12 @@ protected:
     };
 
     using TableList = std::list<TableInfo*>;
-    using SnapMap = std::unordered_map<DB*, SnapTableList*>;
 
 // === FUNCTIONS
     // Get the tables captured by the given snapshot.
     // `snap_tables_out` will be `nullptr` if `snap_handle` is `nullptr`.
     Status getSnapTableList(DB* snap_handle,
-                            const SnapTableList*& snap_tables_out);
+                            const SnapTableList*& snap_tables_out) const;
 
     // Equivalent to `TableManifest::getTables*()`, but search the tables
     // captured by the given snapshot. The caller releases the returned
@@ -593,8 +601,10 @@ protected:
     TableMgrOptions opt;
     TableManifest* mani;
 
-    std::mutex sMapLock;
-    SnapMap sMap;
+    /// Guard publication of roots and routing changes against capture.
+    mutable std::mutex directoryLock;
+    /// Never keep retired tables alive solely for incremental capture.
+    mutable std::weak_ptr<SnapTableList> latestDirectory;
 
     std::mutex L0Lock;
 

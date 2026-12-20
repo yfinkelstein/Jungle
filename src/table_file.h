@@ -26,6 +26,7 @@ limitations under the License.
 #include <atomic>
 #include <list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 
@@ -119,10 +120,6 @@ public:
                            bool call_fsync);
 
     Status changeOptions(const TableFileOptions& new_opt);
-
-    Status openSnapshot(DB* snap_handle,
-                        const uint64_t checkpoint);
-    Status closeSnapshot(DB* snap_handle);
 
     Status sync();
 
@@ -259,21 +256,53 @@ public:
 
     Status getMaxKey(SizedBuf& max_key_out);
 
+    /// Immutable roots and WAL with a bounded pool of independent readers.
     class Snapshot {
     public:
-        Snapshot(TableFile* t_file,
-                 fdb_kvs_handle* fdb_snap,
-                 uint64_t fdb_seqnum)
-            : tFile(t_file)
-            , fdbSnap(fdb_snap)
-            , fdbSeqnum(fdb_seqnum)
-            , refCount(1)
-            {}
-        TableFile* tFile;
-        fdb_kvs_handle* fdbSnap;
-        uint64_t fdbSeqnum;
-        uint32_t refCount;
+        /// Take ownership of a pinned ForestDB handle at the given marker.
+        Snapshot(fdb_kvs_handle* source, uint64_t marker)
+            : fdbSeqnum(marker), fdbSnap(source) {}
+        /// Close clones before their source, after the final lease ends.
+        ~Snapshot();
+        /// Transfer an idle reader or clone the source, reporting clone failure.
+        Status borrow(fdb_kvs_handle*& reader);
+        /// Return an exclusive reader or close it if either budget is full.
+        void release(fdb_kvs_handle* reader);
+        /// Exact ForestDB marker, independent of Jungle log sequence.
+        const uint64_t fdbSeqnum;
+    private:
+        /// Owned clone source, null only for a known empty historical partition.
+        fdb_kvs_handle* const fdbSnap;
+        /// Serializes pool operations and cloning only.
+        std::mutex lock;
+        /// Up to four inactive readers per image.
+        fdb_kvs_handle* idle[4];
+        /// Occupied prefix of idle, protected by lock.
+        size_t count = 0;
     };
+
+    /// Exclusive mutable reader held across callbacks or until cursor close.
+    struct Reader {
+        /// Start without a lease.
+        Reader() = default;
+        /// A mutable handle cannot be shared.
+        Reader(const Reader&) = delete;
+        /// Prohibit duplicate ownership.
+        Reader& operator=(const Reader&) = delete;
+        /// Return the reader even on early exits.
+        ~Reader() { reset(); }
+        /// Borrow from the directory or the live file when snap is null.
+        Status acquire(const TableFile* file, DB* snap);
+        /// Return the handle before unpinning its source.
+        void reset();
+        /// Pins roots while the caller holds the enclosing table reference.
+        std::shared_ptr<Snapshot> image;
+        /// Exclusive reader or null between leases.
+        fdb_kvs_handle* handle = nullptr;
+    };
+
+    /// Pin the latest image (zero) or open the mapped historical marker.
+    Status capture(uint64_t checkpoint, std::shared_ptr<Snapshot>& image);
 
     class Iterator {
     public:
@@ -310,11 +339,9 @@ public:
             BY_SEQ = 1,
         } type;
         TableFile* tFile;
-        // Snapshot of Table file.
-        Snapshot* tFileSnap;
-        // Snapshot handle of ForestDB.
-        fdb_kvs_handle* fdbSnap;
-        // Iterator handle of ForestDB, derived from `fdbSnap`.
+        /// Holds a clone for the entire ForestDB iterator lifetime.
+        Reader reader;
+        // ForestDB iterator derived from the leased reader.
         fdb_iterator* fdbItr;
         uint64_t minSeq;
         uint64_t maxSeq;
@@ -323,11 +350,8 @@ public:
         bool prevNextHappened;
     };
 
+    /// Refresh committed roots, invalidating future captures on failure.
     Status updateSnapshot();
-
-    Status leaseSnapshot(Snapshot*& snapshot_out);
-
-    Status returnSnapshot(Snapshot* snapshot);
 
     TableInfo* getTableInfo() const { return tableInfo.load(); }
 
@@ -471,18 +495,11 @@ private:
     // Lock for `chkMap`.
     std::mutex chkMapLock;
 
-    // Map {Jungle snapshot handle, ForestDB snapshot handles}
-    std::unordered_map<DB*, fdb_kvs_handle*> snapHandles;
-
-    // Lock of `snapHandles`.
-    std::mutex snapHandlesLock;
-
-    // Pre-opened the snapshot of the latest Table.
-    // The first one is the newest one.
-    std::list<Snapshot*> latestSnapshot;
+    /// Current committed image, shared with captured directories.
+    std::shared_ptr<Snapshot> latestSnapshot;
 
     // Lock of `latestSnapshot`.
-    std::mutex latestSnapshotLock;
+    mutable std::mutex latestSnapshotLock;
 
     // Bloom filter for key.
     BloomFilter* bfByKey;
