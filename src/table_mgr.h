@@ -182,6 +182,22 @@ public:
     Status cloneManifest(const std::string& dst_path,
                          std::shared_ptr<SnapTableList>& table_list_out);
 
+    /// Test-only override confined to this thread and lexical scope.
+    class SnapshotCaptureFault {
+    public:
+        /// Fail uncached builds at this one-based unique file index (zero disables).
+        explicit SnapshotCaptureFault(size_t file_index);
+        /// Restore the enclosing fault setting on the same thread.
+        ~SnapshotCaptureFault();
+        /// Keep one owner of the restoration obligation.
+        SnapshotCaptureFault(const SnapshotCaptureFault&) = delete;
+        /// Prevent reassignment of a live fault scope.
+        SnapshotCaptureFault& operator=(const SnapshotCaptureFault&) = delete;
+    private:
+        /// Thread-local setting to restore on scope exit.
+        const size_t previous;
+    };
+
     /// Pin the current directory for zero or capture the historical checkpoint.
     Status openSnapshot(const uint64_t checkpoint,
                         std::shared_ptr<SnapTableList>& table_list_out);

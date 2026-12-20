@@ -15,6 +15,7 @@ limitations under the License.
 **************************************************************************/
 
 #include "jungle_test_common.h"
+#include "table_mgr.h"
 
 #include "libjungle/jungle.h"
 
@@ -262,13 +263,12 @@ int snapshot_capture_retry_and_reuse_test() {
     CHK_Z(db->sync(false));
     CHK_Z(db->flushLogs());
 
-    jungle::DebugParams debug;
-    debug.failSnapshotCaptureAt = 2;
-    jungle::DB::setDebugParams(debug);
     jungle::DB* failed = nullptr;
-    const jungle::Status capture_error = db->openSnapshot(&failed);
-    jungle::DB::setDebugParams(jungle::DebugParams());
-    CHK_OK(capture_error == jungle::Status::FDB_OPEN_KVS_FAIL);
+    {
+        jungle::TableMgr::SnapshotCaptureFault fault(2);
+        const jungle::Status capture_error = db->openSnapshot(&failed);
+        CHK_OK(capture_error == jungle::Status::FDB_OPEN_KVS_FAIL);
+    }
     CHK_OK(failed == nullptr);
 
     jungle::DB* first = nullptr;

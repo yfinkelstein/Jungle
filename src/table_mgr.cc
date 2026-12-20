@@ -643,6 +643,21 @@ Status TableMgr::cloneManifest(const std::string& dst_path,
     return Status();
 }
 
+/// Fault index for captures on this thread only. Zero leaves all files enabled.
+static thread_local size_t snapshotCaptureFaultIndex = 0;
+
+/// Install this scope's test fault without touching global debug settings.
+TableMgr::SnapshotCaptureFault::SnapshotCaptureFault(size_t file_index)
+    : previous(snapshotCaptureFaultIndex)
+{
+    snapshotCaptureFaultIndex = file_index;
+}
+
+/// Restore the prior setting even if capture failed or threw.
+TableMgr::SnapshotCaptureFault::~SnapshotCaptureFault() {
+    snapshotCaptureFaultIndex = previous;
+}
+
 /// Capture immutable routing, reusing a still-pinned current directory if possible.
 Status TableMgr::openSnapshot(const uint64_t checkpoint,
                               std::shared_ptr<SnapTableList>& table_list_out)
@@ -657,7 +672,7 @@ Status TableMgr::openSnapshot(const uint64_t checkpoint,
         }
     }
     directoryBuilds.fetch_add(1, std::memory_order_relaxed);
-    const size_t fail_at = DB::getDebugParams().failSnapshotCaptureAt;
+    const size_t fail_at = snapshotCaptureFaultIndex;
     auto t_list = std::make_shared<SnapTableList>();
 
     SizedBuf empty_key;
