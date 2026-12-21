@@ -55,6 +55,10 @@ Status Iterator::init(DB* dd,
         (void)avl_ret;
     }
     p->itrs.push_back(ctx_log);
+    if (dd->sn && !s && s != Status::OUT_OF_RANGE) {
+        close();
+        return s;
+    }
 
     // TableMgr iterator
     ItrInt::ItrItem* ctx_table = new ItrInt::ItrItem();
@@ -63,6 +67,7 @@ Status Iterator::init(DB* dd,
                                    p->db->p->tableMgr,
                                    start_key,
                                    end_key );
+    if (s) s = ctx_table->tableItr->get(ctx_table->lastRec);
     if (!s && s != Status::OUT_OF_RANGE && s != Status::TABLES_ARE_DISABLED) {
         // Intolerable error.
         DELETE(ctx_table->tableItr);
@@ -71,7 +76,6 @@ Status Iterator::init(DB* dd,
         return s;
     }
 
-    if (s) s = ctx_table->tableItr->get(ctx_table->lastRec);
     if (s) {
         avl_node* avl_ret =
             avl_insert(&p->curWindow, &ctx_table->an, ItrInt::ItrItem::cmpKey);
@@ -90,7 +94,12 @@ Status Iterator::init(DB* dd,
             _get_entry(p->windowCursor, ItrInt::ItrItem, an);
         while (cur_item && !cur_item->lastRec.isIns()) {
             s = next();
-            if (!s) return Status();
+            if (!p->fatalError.ok()) s = p->fatalError;
+            if (s == Status::OUT_OF_RANGE) return Status();
+            if (!s) {
+                close();
+                return s;
+            }
             cur_item = _get_entry(p->windowCursor, ItrInt::ItrItem, an);
         }
     }
@@ -313,6 +322,12 @@ Status Iterator::next() {
 
             if (item->logItr) s = item->logItr->next();
             if (item->tableItr) s = item->tableItr->next();
+            if (p->type == ItrInt::BY_KEY && !s && s != Status::OUT_OF_RANGE) {
+                // Keep the existing contract: the next get() reports a failed landing.
+                p->fatalError = s;
+                cur_key.free();
+                return Status();
+            }
         }
 
         if (s) {
@@ -324,21 +339,18 @@ Status Iterator::next() {
             if (item->tableItr) {
                 s = item->tableItr->get(item->lastRec);
             }
+            if (!s && (p->type == ItrInt::BY_KEY || s == Status::CHECKSUM_ERROR ||
+                       s == Status::FILE_CORRUPTION)) {
+                // Never compare a failed read or let another source hide the error.
+                p->fatalError = s;
+                cur_key.free();
+                return Status();
+            }
 
             avl_cmp_func* cmp_func = (p->type == ItrInt::BY_SEQ)
                                      ? (ItrInt::ItrItem::cmpSeq)
                                      : (ItrInt::ItrItem::cmpKey);
             avl_node* avl_ret = avl_insert(&p->curWindow, &item->an, cmp_func);
-
-            if (s == Status::CHECKSUM_ERROR || s == Status::FILE_CORRUPTION) {
-                // Intolerable error.
-                p->fatalError = s;
-                cur_key.free();
-
-                // To make next `get()` call return error,
-                // return this function without error.
-                return Status();
-            }
 
             assert(avl_ret == &item->an);
             (void)avl_ret;

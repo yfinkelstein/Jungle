@@ -784,6 +784,63 @@ int compression_mutable_cb_wo_decompress_test(bool with_meta) {
 }
 
 
+/** A damaged table must stop a pinned forward scan even with a healthy log key remaining. */
+int snapshot_decompression_error_test() {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.numL0Partitions = 1;
+    config.compOpt.cbGetMaxSize = dummy_get_max_size;
+    config.compOpt.cbCompress = dummy_compress;
+    config.compOpt.cbDecompress = dummy_decompress;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(db->set(jungle::KV("a", std::string(512, 'a'))));
+    CHK_Z(db->set(jungle::KV("b", std::string(1024, 'b'))));
+    CHK_Z(db->sync(false));
+    CHK_Z(db->flushLogs());
+    CHK_Z(jungle::DB::close(db));
+
+    /** Inject a short decode only for the second table value, independent of the codec. */
+    config.compOpt.cbDecompress = [](jungle::DB* db, const jungle::SizedBuf& src,
+                                    jungle::SizedBuf& dst) -> ssize_t {
+        if (dst.size == 1024) return -1;
+        return dummy_decompress(db, src, dst);
+    };
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(db->set(jungle::KV("c", "healthy")));
+    jungle::DB* snapshot = nullptr;
+    CHK_Z(db->openSnapshot(&snapshot));
+
+    jungle::Iterator empty;
+    CHK_Z(empty.init(snapshot, jungle::SizedBuf("z")));
+    jungle::Record rec;
+    jungle::Record::Holder holder(rec);
+    CHK_EQ(jungle::Status::KEY_NOT_FOUND, empty.get(rec).getValue());
+    CHK_Z(empty.close());
+
+    jungle::Iterator first;
+    CHK_EQ(jungle::Status::DECOMPRESSION_FAILED,
+           first.init(snapshot, jungle::SizedBuf("b")).getValue());
+    CHK_Z(first.close());
+
+    jungle::Iterator forward;
+    CHK_Z(forward.init(snapshot));
+    CHK_Z(forward.get(rec));
+    CHK_EQ(std::string("a"), rec.kv.key.toString());
+    rec.free();
+    CHK_Z(forward.next());
+    CHK_EQ(jungle::Status::DECOMPRESSION_FAILED, forward.get(rec).getValue());
+    CHK_EQ(jungle::Status::DECOMPRESSION_FAILED, forward.next().getValue());
+    CHK_Z(forward.close());
+    CHK_Z(jungle::DB::close(snapshot));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
@@ -800,6 +857,7 @@ int main(int argc, char** argv) {
     }
 
     //ts.options.printTestMessage = true;
+    ts.doTest("snapshot decompression error test", snapshot_decompression_error_test);
     ts.doTest( "compression correctness test",
                compression_correctness_test );
 

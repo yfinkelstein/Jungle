@@ -1555,6 +1555,7 @@ Status TableFile::decompressValue(DB* parent_db,
     ssize_t output_len =
         db_config->compOpt.cbDecompress(parent_db, rec_io.kv.value, decomp_buf);
     if (output_len != i_meta.originalValueLen) {
+        decomp_buf.free();
         _log_fatal(myLog, "decompression failed: %zd, db %s, key %s",
                    output_len,
                    parent_db->getPath().c_str(),

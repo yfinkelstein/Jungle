@@ -54,6 +54,9 @@ Status TableFile::Iterator::init(DB* snap_handle,
                            start_key.data, start_key.size,
                            end_key.data, end_key.size,
                            FDB_ITR_NO_DELETES);
+    if (fs == FDB_RESULT_CHECKSUM_ERROR || fs == FDB_RESULT_FILE_CORRUPTION) {
+        return toJungleStatus(fs);
+    }
     if (fs != FDB_RESULT_SUCCESS) return Status::FDB_OPEN_KVS_FAIL;
 
     type = BY_KEY;
@@ -113,7 +116,11 @@ Status TableFile::Iterator::get(Record& rec_out) {
     fdb_doc *doc = safeMode ? nullptr : &tmp_doc;
     fs = fdb_iterator_get(fdbItr, &doc);
     if (fs != FDB_RESULT_SUCCESS) {
-        if (fs == FDB_RESULT_KEY_NOT_FOUND) {
+        // A key cursor on an empty interval has no current offset.
+        if (type == BY_KEY && !prevNextHappened && fs == FDB_RESULT_ITERATOR_FAIL) {
+            return Status::OUT_OF_RANGE;
+        }
+        if (type == BY_SEQ && fs == FDB_RESULT_KEY_NOT_FOUND) {
             return Status::KEY_NOT_FOUND;
         }
         // Otherwise, error.
@@ -184,7 +191,10 @@ Status TableFile::Iterator::getMeta(Record& rec_out,
     fdb_doc *doc = safeMode ? nullptr : &tmp_doc;
     fs = fdb_iterator_get_metaonly(fdbItr, &doc);
     if (fs != FDB_RESULT_SUCCESS) {
-        if (fs == FDB_RESULT_KEY_NOT_FOUND) {
+        if (type == BY_KEY && !prevNextHappened && fs == FDB_RESULT_ITERATOR_FAIL) {
+            return Status::OUT_OF_RANGE;
+        }
+        if (type == BY_SEQ && fs == FDB_RESULT_KEY_NOT_FOUND) {
             return Status::KEY_NOT_FOUND;
         }
         // Otherwise, error.
@@ -243,6 +253,9 @@ Status TableFile::Iterator::next() {
 
     fdb_status fs;
     fs = fdb_iterator_next(fdbItr);
+    if (type == BY_KEY && fs != FDB_RESULT_SUCCESS && fs != FDB_RESULT_ITERATOR_FAIL) {
+        return toJungleStatus(fs);
+    }
     if (fs != FDB_RESULT_SUCCESS) {
         fs = fdb_iterator_prev(fdbItr);
         assert(fs == FDB_RESULT_SUCCESS);

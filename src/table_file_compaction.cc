@@ -222,6 +222,7 @@ Status TableFile::compactToManually(FdbHandle* compact_handle,
 
     // Create bloom filter for destination file.
     BloomFilter* dst_bf = nullptr;
+    GcDelete<BloomFilter*> gc_dst_bf(dst_bf);
     if ( local_config.bloomFilterBitsPerUnit > 0.0 ) {
         // Calculate based on WSS.
         uint64_t bf_bitmap_size = myOpt.bloomFilterSize;
@@ -273,6 +274,7 @@ Status TableFile::compactToManually(FdbHandle* compact_handle,
             rec_out.free();
         } while (false); // dummy loop to use break;
         itr.close();
+        if (!s && s != Status::OUT_OF_RANGE) return s;
     }
 
     // Flush block cache for every given second.
@@ -423,6 +425,7 @@ Status TableFile::compactToManually(FdbHandle* compact_handle,
                                 FDB_ITR_NO_DELETES );
         if (fs != FDB_RESULT_SUCCESS) return Status::MANUAL_COMPACTION_OPEN_FAILED;
 
+        GcFunc gc_itr( std::bind(fdb_iterator_close, itr) );
         do {
             fdb_doc tmp_doc;
             memset(&tmp_doc, 0x0, sizeof(tmp_doc));
@@ -430,8 +433,7 @@ Status TableFile::compactToManually(FdbHandle* compact_handle,
             fdb_doc *ret_doc = &tmp_doc;
             fs = fdb_iterator_get(itr, &ret_doc);
             if (fs != FDB_RESULT_SUCCESS) {
-                if (fs == FDB_RESULT_KEY_NOT_FOUND ||
-                    fs == FDB_RESULT_ITERATOR_FAIL) {
+                if (fs == FDB_RESULT_ITERATOR_FAIL) {
                     // Expected normal error codes when it is out of range,
                     // finish compaction.
                     _log_info(myLog, "[COMPACTION] fdb_iterator_get returned: %d", fs);
@@ -448,7 +450,10 @@ Status TableFile::compactToManually(FdbHandle* compact_handle,
                 break;
             }
 
-        } while (fdb_iterator_next(itr) == FDB_RESULT_SUCCESS);
+            fs = fdb_iterator_next(itr);
+            if (fs == FDB_RESULT_ITERATOR_FAIL) break;
+            if (fs != FDB_RESULT_SUCCESS) return toJungleStatus(fs);
+        } while (true);
     }
 
     uint64_t elapsed_us = std::max( tt.getUs(), (uint64_t)1 );
@@ -465,14 +470,9 @@ Status TableFile::compactToManually(FdbHandle* compact_handle,
     // WARNING: Should be done before commit.
     if (dst_bf) {
         saveBloomFilter(dst_filename + ".bf", dst_bf, true);
-        DELETE(dst_bf);
+        gc_dst_bf.gcNow();
     }
     dst_handle->commit();
-
-    if (itr) {
-        fs = fdb_iterator_close(itr);
-        itr = nullptr;
-    }
 
     return s;
 }
@@ -500,6 +500,7 @@ Status TableFile::mergeCompactTo(const std::string& file_to_merge,
 
     // Create bloom filter for destination file.
     BloomFilter* dst_bf = nullptr;
+    GcDelete<BloomFilter*> gc_dst_bf(dst_bf);
     if ( db_config->bloomFilterBitsPerUnit > 0.0 ) {
         // Calculate based on WSS if this (origin) table.
         uint64_t bf_bitmap_size = myOpt.bloomFilterSize;
@@ -557,10 +558,13 @@ Status TableFile::mergeCompactTo(const std::string& file_to_merge,
         fdb_status my_fs = FDB_RESULT_SUCCESS;
         fdb_status merge_fs = FDB_RESULT_SUCCESS;
 
-        if (!my_doc) my_fs = fdb_iterator_get(my_itr, &my_doc);
-        if (!merge_doc) merge_fs = fdb_iterator_get(merge_itr, &merge_doc);
-        if ( my_fs    != FDB_RESULT_SUCCESS &&
-             merge_fs != FDB_RESULT_SUCCESS ) break;
+        if (!my_doc && !my_itr_ended) my_fs = fdb_iterator_get(my_itr, &my_doc);
+        if (!merge_doc && !merge_itr_ended) merge_fs = fdb_iterator_get(merge_itr, &merge_doc);
+        if (my_fs == FDB_RESULT_ITERATOR_FAIL) my_itr_ended = true;
+        else if (my_fs != FDB_RESULT_SUCCESS) s = toJungleStatus(my_fs);
+        if (merge_fs == FDB_RESULT_ITERATOR_FAIL) merge_itr_ended = true;
+        else if (merge_fs != FDB_RESULT_SUCCESS) s = toJungleStatus(merge_fs);
+        if (!s || (my_itr_ended && merge_itr_ended)) break;
 
         int cmp = 0;
         if ( my_doc && !merge_doc) cmp = -1;
@@ -642,19 +646,20 @@ Status TableFile::mergeCompactTo(const std::string& file_to_merge,
         fdb_doc_free(doc_chosen);
 
         // Move iterator of choosen doc.
-        if (!my_doc) {
+        if (!my_doc && !my_itr_ended) {
             my_fs = fdb_iterator_next(my_itr);
-            if (my_fs != FDB_RESULT_SUCCESS) my_itr_ended = true;
+            if (my_fs == FDB_RESULT_ITERATOR_FAIL) my_itr_ended = true;
+            else if (my_fs != FDB_RESULT_SUCCESS) s = toJungleStatus(my_fs);
         }
-        if (!merge_doc) {
+        if (!merge_doc && !merge_itr_ended) {
             merge_fs = fdb_iterator_next(merge_itr);
-            if (merge_fs != FDB_RESULT_SUCCESS) merge_itr_ended = true;
+            if (merge_fs == FDB_RESULT_ITERATOR_FAIL) merge_itr_ended = true;
+            else if (merge_fs != FDB_RESULT_SUCCESS) s = toJungleStatus(merge_fs);
         }
 
+        if (!s) break;
         if (!tableMgr->isCompactionAllowed()) {
             s = Status::COMPACTION_CANCELLED;
-            if (my_doc) fdb_doc_free(my_doc);
-            if (merge_doc) fdb_doc_free(merge_doc);
             break;
         }
 
@@ -671,10 +676,16 @@ Status TableFile::mergeCompactTo(const std::string& file_to_merge,
     // Until both iterators reach end.
     } while ( !my_itr_ended || !merge_itr_ended );
 
+    if (!s) {
+        if (my_doc) fdb_doc_free(my_doc);
+        if (merge_doc) fdb_doc_free(merge_doc);
+        return s;
+    }
+
     // WARNING: Should be done before commit.
     if (dst_bf) {
         saveBloomFilter(dst_filename + ".bf", dst_bf, true);
-        DELETE(dst_bf);
+        gc_dst_bf.gcNow();
     }
     dst_handle->commit();
 

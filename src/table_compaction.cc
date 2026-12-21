@@ -403,7 +403,8 @@ Status TableMgr::compactLevelItr(const CompactOptions& options,
 
             update_next_table_info(rec_out, offset_out, value_size_out);
 
-        } while (itr->next().ok());
+        } while ((s = itr->next()).ok());
+        if (s != Status::OUT_OF_RANGE) throw s;
         itr->close();
         DELETE(itr);
     }
