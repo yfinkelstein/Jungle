@@ -20,7 +20,7 @@ Level-2   [Table-range(0-10)]  [Table-range(11-20)]  ...
 ...
 ```
 
-Once a new update comes in, it is inserted into *MemTable*, which is an in-memory ordered index based on lock-free [Skiplist](https://en.wikipedia.org/wiki/Skip_list). Each MemTable has a corresponding log file on disk, and the contents of MemTables are periodically synced to log file for durability. Records in a log file are stored in chronological order, so that we always need corresponding MemTables to serve `get` operation in `O(log N)` time. Different log files or MemTables may have duplicate key.
+Once a new update comes in, it is inserted into *MemTable*, which is an in-memory ordered index based on lock-free [Skiplist](https://en.wikipedia.org/wiki/Skip_list). Each MemTable has a corresponding log file on disk. A sync writes pending records to that file and optionally calls `fsync`. Records in a log file are stored in chronological order, so that we always need corresponding MemTables to serve `get` operation in `O(log N)` time. Different log files or MemTables may have duplicate key. [Write-ahead log design](write_ahead_log.md)
 
 Each MemTable has a limit on both size and the number of records. A new MemTable and log file pair is created if the last one becomes full. Only the latest MemTable serves the incoming traffic, while older ones become immutable.
 
