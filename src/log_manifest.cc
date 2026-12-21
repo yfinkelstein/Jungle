@@ -1066,12 +1066,14 @@ Status LogManifest::getLogFileInfoRange(const uint64_t s_log_inc,
     return Status();
 }
 
+/** Pin the newest file starting at or below the requested sequence, subject to range checks. */
 Status LogManifest::getLogFileInfoBySeq(const uint64_t seq_num,
                                         LogFileInfo*& info_out,
                                         bool force_not_load_memtable,
                                         bool allow_non_exact_match)
 {
-    LogFileInfo query(0);
+    // Include every file at this start sequence in the floor search.
+    LogFileInfo query(UINT64_MAX);
     query.startSeq = seq_num;
     skiplist_node* cursor = skiplist_find_smaller_or_equal
                             ( &logFilesBySeq, &query.snodeBySeq );

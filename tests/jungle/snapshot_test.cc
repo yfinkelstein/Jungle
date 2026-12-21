@@ -33,6 +33,69 @@ limitations under the License.
 #include <stdio.h>
 
 namespace snapshot_test {
+/**
+ * Reopen a log header persisted before its first record. The replacement
+ * log shares its start sequence, and must win both exact and floor searches.
+ */
+int snapshot_after_empty_log_reopen_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    config.numL0Partitions = 1;
+    config.maxEntriesInLogFile = 2;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->set(jungle::KV("key", "first")));
+    CHK_Z(db->set(jungle::KV("key", "second")));
+    uint64_t checkpoint = 0;
+    CHK_Z(db->checkpoint(checkpoint));
+    CHK_EQ(2, checkpoint);
+
+    // Rollover persists the new header and manifest, leaving the write in memory.
+    CHK_Z(db->set(jungle::KV("key", "unsynced")));
+    const std::string clone = path + "_reopen";
+    TestSuite::copyfile(path, clone);
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, clone, config));
+    uint64_t seq = 0;
+    CHK_Z(db->getMaxSeqNum(seq));
+    CHK_EQ(checkpoint, seq);
+    CHK_Z(db->set(jungle::KV("key", "third")));
+    CHK_Z(db->set(jungle::KV("key", "fourth")));
+    CHK_Z(db->sync());
+    CHK_Z(db->getMaxSeqNum(seq));
+    CHK_EQ(4, seq);
+
+    // Sequence 4 is strictly above both starts, independent of skiplist heights.
+    jungle::DB* latest = nullptr;
+    CHK_Z(db->openSnapshot(&latest));
+    jungle::KV exact;
+    jungle::KV::Holder free_exact(exact);
+    CHK_Z(db->getSN(3, exact));
+    CHK_EQ(std::string("third"), exact.value.toString());
+    jungle::DB* historical = nullptr;
+    CHK_Z(db->openSnapshot(&historical, checkpoint));
+    CHK_Z(db->flushLogs());
+    jungle::SizedBuf value;
+    jungle::SizedBuf::Holder free_value(value);
+    CHK_Z(latest->get("key", value));
+    CHK_EQ(std::string("fourth"), value.toString());
+    value.free();
+    CHK_Z(historical->get("key", value));
+    CHK_EQ(std::string("second"), value.toString());
+    CHK_Z(jungle::DB::close(historical));
+    CHK_Z(jungle::DB::close(latest));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 
 /** Stops one reader inside the table comparator while another reader uses the same snapshot. */
 class SnapshotReadGate {
@@ -1813,6 +1876,7 @@ using namespace snapshot_test;
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
+    ts.doTest("snapshot after empty log reopen", snapshot_after_empty_log_reopen_test);
     ts.doTest("concurrent readers of one snapshot", concurrent_shared_snapshot_read_test);
     ts.doTest("snapshots with distinct log boundaries", snapshots_with_distinct_log_boundaries_test);
     ts.doTest("snapshot capture retry and reuse", snapshot_capture_retry_and_reuse_test);
