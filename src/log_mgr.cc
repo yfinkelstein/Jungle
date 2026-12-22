@@ -524,10 +524,11 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
                 LogFile::getLogFileName(opt.path, opt.prefixNum, new_log_num);
         auto l_new_file = std::make_unique<LogFile>(this);
         l_new_file->setLogger(myLog);
-        // A reopened empty initial file has no maximum. Its replacement
-        // starts at the first valid sequence instead of wrapping to zero.
+        // WAL recovery discards empty tails following records. Only an
+        // empty WAL needs the initial sequence. Never reserve the sentinel.
         const uint64_t last_seq = cur_log_file_info->file->getMaxSeqNum();
         const uint64_t start_seqnum = valid_number(last_seq) ? last_seq + 1 : 1;
+        if (!valid_number(start_seqnum)) return Status::INVALID_SEQNUM;
         s = l_new_file->create( l_filename,
                                 db_config->directIoOpt.enabled
                                     && FileOps::supportDirectIO()

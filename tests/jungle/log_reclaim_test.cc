@@ -96,6 +96,31 @@ int prepared_empty_wal_rollover_test() {
     return 0;
 }
 
+/** A full WAL at the final usable sequence must reject automatic rollover
+ * without creating a segment indexed by the uninitialized sentinel. */
+int exhausted_wal_rollover_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.maxEntriesInLogFile = 1;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::init(jungle::GlobalConfig()));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->setSN(jungle::NOT_INITIALIZED - 1, jungle::KV("end", "end")));
+    CHK_Z(db->sync(true));
+    CHK_EQ(jungle::Status::INVALID_SEQNUM,
+           db->set(jungle::KV("extra", "extra")).getValue());
+    jungle::DBStats stats;
+    CHK_Z(db->getStats(stats));
+    CHK_EQ(0, stats.maxLogIndex);
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int basic_log_reclaim_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1715,6 +1740,9 @@ int manifest_crash_stale_before_empty_tail_test(bool zero_length_last) {
     CHK_Z(verify_manifest_crash_recovery(
         filename, config, 2, {{445, 456}}, 456,
         {{445, 450}, {451, 456}}));
+    // After the next three appends and second reopen, each range is disjoint.
+    CHK_Z(check_manifest_entries(filename + "/log0000_manifest",
+                                 {{445, 450}, {451, 456}, {457, 459}}));
     CHK_Z(jungle::shutdown());
     TEST_SUITE_CLEANUP_PATH();
     return 0;
@@ -3296,6 +3324,7 @@ int main(int argc, char** argv) {
 
     //ts.options.printTestMessage = true;
     ts.doTest("prepared empty WAL rollover", prepared_empty_wal_rollover_test);
+    ts.doTest("exhausted WAL rollover", exhausted_wal_rollover_test);
     ts.doTest("basic log reclaim test",
               basic_log_reclaim_test);
 
