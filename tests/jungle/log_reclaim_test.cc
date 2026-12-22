@@ -33,6 +33,69 @@ namespace log_reclaim_test {
 TestSuite::Msg mm;
 static const size_t WAIT_MS = 10 * 1000;
 
+/** Reopen an offline-prepared empty WAL. New explicit sequences must rotate
+ * even when historical overwrites are allowed. Evict before checking the
+ * exact records, then recover them again from the retained file set. */
+int prepared_empty_wal_rollover_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.logFileReclaimerSleep_sec = 1;
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.allowOverwriteSeqNum = true;
+    config.skipManifestSync = false;
+    config.serializeMultiThreadedLogFlush = true;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::init(global));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+
+    config.maxEntriesInLogFile = 4;
+    config.logFileTtl_sec = 1;
+    config.maxKeepingMemtables = 3;
+    CHK_Z(jungle::init(global));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    for (uint64_t seq = 1; seq <= 48; ++seq) {
+        const auto key = std::to_string(seq);
+        CHK_Z(db->setSN(seq, jungle::KV(key, key)));
+        CHK_Z(db->sync(true));
+    }
+    jungle::DBStats stats;
+    CHK_Z(db->getStats(stats));
+    CHK_TRUE(stats.maxLogIndex >= 12);
+    for (size_t i = 0; i < WAIT_MS / 50 && stats.numOpenMemtables > 2; ++i) {
+        TestSuite::sleep_ms(50);
+        CHK_Z(db->getStats(stats));
+    }
+    CHK_TRUE(stats.numOpenMemtables <= 2);
+
+    // A genuine overwrite must still find its original immutable file.
+    CHK_Z(db->setSN(9, jungle::KV("9", "updated")));
+    CHK_Z(db->sync(true));
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            CHK_Z(jungle::init(global));
+            CHK_Z(jungle::DB::open(&db, path, config));
+        }
+        for (uint64_t seq = 1; seq <= 48; ++seq) {
+            jungle::KV kv;
+            jungle::KV::Holder holder(kv);
+            CHK_Z(db->getSN(seq, kv));
+            const auto key = std::to_string(seq);
+            CHK_EQ(key, kv.key.toString());
+            CHK_EQ((seq == 9 ? "updated" : key), kv.value.toString());
+        }
+        CHK_Z(jungle::DB::close(db));
+        CHK_Z(jungle::shutdown());
+    }
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int basic_log_reclaim_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -3232,6 +3295,7 @@ int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
     //ts.options.printTestMessage = true;
+    ts.doTest("prepared empty WAL rollover", prepared_empty_wal_rollover_test);
     ts.doTest("basic log reclaim test",
               basic_log_reclaim_test);
 

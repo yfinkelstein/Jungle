@@ -524,7 +524,10 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
                 LogFile::getLogFileName(opt.path, opt.prefixNum, new_log_num);
         auto l_new_file = std::make_unique<LogFile>(this);
         l_new_file->setLogger(myLog);
-        uint64_t start_seqnum = cur_log_file_info->file->getMaxSeqNum() + 1;
+        // A reopened empty initial file has no maximum. Its replacement
+        // starts at the first valid sequence instead of wrapping to zero.
+        const uint64_t last_seq = cur_log_file_info->file->getMaxSeqNum();
+        const uint64_t start_seqnum = valid_number(last_seq) ? last_seq + 1 : 1;
         s = l_new_file->create( l_filename,
                                 db_config->directIoOpt.enabled
                                     && FileOps::supportDirectIO()

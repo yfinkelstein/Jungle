@@ -1108,18 +1108,10 @@ Status LogManifest::getLogFileInfoBySeq(const uint64_t seq_num,
     }
 
     if ( file->getMaxSeqNum() < seq_num ) {
-        // Given seq number is bigger than this file's max seq number.
-        // * If this file is not the last file, follow
-        //   `allow_non_exact_match` flag.
-        // * If it is the last file, we should return LOG_FILE_NOT_FOUND,
-        //   as the given seq number is will be the biggest one (so that
-        //   not an overwrite).
-        skiplist_node* next_cursor = skiplist_next(&logFilesBySeq, cursor);
-        bool is_last_file = (next_cursor == nullptr);
-        if (next_cursor) {
-            skiplist_release_node(next_cursor);
-        }
-        if (is_last_file || !allow_non_exact_match) {
+        // An empty predecessor can sort after the physical tail because
+        // its minimum sequence is NOT_INITIALIZED. Only interior gaps
+        // may count as overwrites. Appends must honor rollover limits.
+        if (!allow_non_exact_match || info->logFileNum == maxLogFileNum.load(MOR)) {
             info->done();
             skiplist_release_node(cursor);
             return Status::LOG_FILE_NOT_FOUND;
