@@ -789,11 +789,21 @@ Status LogManifest::storeInternal(bool call_fsync) {
     // Last flushed log file number, 8 bytes
     // Last synced log file number,  8 bytes
     // Number of log files,          4 bytes
+    const DBConfig* config = logMgr->getDbConfig();
+    const bool deferred = config->deferRotationManifestForExternalRedo &&
+                          !config->logSectionOnly && !config->skipManifestSync;
     uint32_t num_log_files = skiplist_get_size(&logFiles);
-    ss.putU64(maxLogFileNum);
-    ss.putU64(lastFlushedLog);
-    ss.putU64(lastSyncedLog);
+    // Only the synced prefix has physical records after a crash. Advertising
+    // later empty files makes recovery start above unsynced sequence gaps.
+    const uint64_t flushed = lastFlushedLog.load();
+    const uint64_t synced = lastSyncedLog.load();
+    const uint64_t high = deferred && valid_number(synced) ? synced : maxLogFileNum.load();
+    ss.putU64(high);
+    ss.putU64(flushed);
+    ss.putU64(synced);
+    const size_t count_offset = ss.pos();
     ss.putU32(num_log_files);
+    uint32_t written = 0;
     _log_debug(myLog,
                "max log file num %ld, last flush %ld, last sync %ld, "
                "num log files %zu",
@@ -808,6 +818,10 @@ Status LogManifest::storeInternal(bool call_fsync) {
         // Last flushed seq number, 8 bytes
         // Last synced seq number,  8 bytes
         LogFileInfo* info = _get_entry(cursor, LogFileInfo, snode);
+        // A rotation publishes its file before advancing the high-water mark.
+        // Never include rows beyond the header's published prefix.
+        if (deferred && info->logFileNum > high) break;
+        ++written;
         LogFile* l_file = info->file;
 
         // WARNING: We should grab `info` due to below
@@ -831,6 +845,14 @@ Status LogManifest::storeInternal(bool call_fsync) {
     }
     if (cursor) skiplist_release_node(cursor);
 
+    // A concurrent rotation can invalidate the size sampled before traversal.
+    // No subsequent rotation hint will repair the count before a crash.
+    if (deferred && written != num_log_files) {
+        const size_t end = ss.pos();
+        ss.pos(count_offset);
+        ss.putU32(written);
+        ss.pos(end);
+    }
     return writeManifest(mani_buf, ss, call_fsync);
 }
 

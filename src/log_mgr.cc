@@ -552,8 +552,10 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
         _log_info(myLog, "moved to a new log file %ld, start seq %s",
                   new_log_num, _seq_str(start_seqnum).c_str());
 
-        if (!db_config->skipManifestSync) {
-            // Sync manifest file.
+        // An external redo source can rebuild unsynced regular LSM writes.
+        // Leave the manifest to sync, keeping its I/O off the writer lock.
+        if (!db_config->skipManifestSync &&
+            (db_config->logSectionOnly || !db_config->deferRotationManifestForExternalRedo)) {
             mani->store(false);
         }
 

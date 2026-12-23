@@ -688,6 +688,11 @@ public:
      * using sequence iterator. Otherwise, some data may not be accessible.
      */
     bool useSequenceIndex;
+
+    /** Regular LSM callers with durable external redo may defer rotation
+     * metadata until sync. Explicit sync still persists the manifest.
+     * Ignored for log-only databases and when skipManifestSync is set. */
+    bool deferRotationManifestForExternalRedo = false;
 };
 
 class GlobalConfig {
