@@ -44,10 +44,46 @@ struct HeldHeader {
 /** Non-owning interception scope on the test's single sync thread only. */
 static thread_local HeldHeader* held_header = nullptr;
 
+/** Scope a manifest fault to one foreground flush in the current test thread. */
+enum class ManifestFault { None, Shrink, Write, Sync, BackupShrink, BackupSync };
+/** Active only during a single synchronous flush. */
+static thread_local ManifestFault manifest_fault = ManifestFault::None;
+/** Count actual injections so a changed system call path fails the test. */
+static thread_local unsigned manifest_hits = 0;
+
+/** Identify just the test log inventory, leaving table and data files untouched. */
+static bool manifest_fd(int fd, bool backup = false) {
+    char path[64], target[4096];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    const auto n = readlink(path, target, sizeof(target) - 1);
+    if (n < 0) return false;
+    target[n] = 0;
+    const auto* name = strrchr(target, '/');
+    return name && !strcmp(name, backup ? "/log0000_manifest.bak" : "/log0000_manifest");
+}
+
+/** Reject the selected manifest fsync only in the selected foreground flush. */
+extern "C" int fsync(int fd) {
+    using Sync = int (*)(int);
+    static auto real_sync = reinterpret_cast<Sync>(dlsym(RTLD_NEXT, "fsync"));
+    if ((manifest_fault == ManifestFault::Sync && manifest_fd(fd)) ||
+        (manifest_fault == ManifestFault::BackupSync && manifest_fd(fd, true))) {
+        ++manifest_hits;
+        errno = EIO;
+        return -1;
+    }
+    return real_sync(fd);
+}
+
 /** Forward ordinary writes. For the selected header, persist four bytes then fail the remainder. */
 extern "C" ssize_t pwrite(int fd, const void* data, size_t size, off_t offset) {
     using Write = ssize_t (*)(int, const void*, size_t, off_t);
     static auto real_write = reinterpret_cast<Write>(dlsym(RTLD_NEXT, "pwrite"));
+    if (manifest_fault == ManifestFault::Write && manifest_fd(fd)) {
+        if (!manifest_hits++) return real_write(fd, data, size / 2, offset);
+        errno = EIO;
+        return -1;
+    }
     if (held_header && offset == 0 && size == 12) {
         held_header->entered.set_value();
         held_header->release.get_future().wait_for(std::chrono::seconds(10));
@@ -63,10 +99,18 @@ extern "C" ssize_t pwrite(int fd, const void* data, size_t size, off_t offset) {
 // Fail `ftruncate` while set, to block the rewind of a partial append.
 static std::atomic<bool> fail_ftruncate(false);
 
+/** Fail both inventory shrinks, only the backup, or the existing append rewind test. */
 extern "C" int ftruncate(int fd, off_t length) {
     using ftruncate_fn = int (*)(int, off_t);
     static ftruncate_fn real_ftruncate =
         reinterpret_cast<ftruncate_fn>(dlsym(RTLD_NEXT, "ftruncate"));
+    if ((manifest_fault == ManifestFault::Shrink && manifest_fd(fd)) ||
+        ((manifest_fault == ManifestFault::Shrink || manifest_fault == ManifestFault::BackupShrink)
+         && manifest_fd(fd, true))) {
+        ++manifest_hits;
+        errno = EIO;
+        return -1;
+    }
     if (fail_ftruncate) {
         errno = EIO;
         return -1;
@@ -78,6 +122,73 @@ extern "C" int ftruncate(int fd, off_t length) {
 namespace sync_and_flush_test {
 
 #ifdef __linux__
+/** Verify two durable keys after an interrupted inventory shrink and a quiet retry.
+ * No snapshot pins the retired log. Both copies precede close and its implicit sync. */
+int manifest_shrink_test(bool deferred, ManifestFault fault) {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.directIoOpt.enabled = false;
+    config.maxEntriesInLogFile = 1;
+    config.serializeMultiThreadedLogFlush = true;
+    config.deferRotationManifestForExternalRedo = deferred;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->set(jungle::KV("a", "first")));
+    CHK_Z(db->set(jungle::KV("b", "second")));
+    CHK_Z(db->sync(true));
+    const auto primary = path + "/log0000_manifest";
+    const auto backup = primary + ".bak";
+    const auto initial = std::filesystem::file_size(primary);
+    jungle::FlushOptions flush;
+    flush.beyondLastSync = true;
+    manifest_hits = 0;
+    manifest_fault = fault;
+    const auto status = db->flushLogs(flush);
+    manifest_fault = ManifestFault::None;
+    const bool backup_only = fault == ManifestFault::BackupShrink || fault == ManifestFault::BackupSync;
+    CHK_EQ(backup_only, status.ok());
+    // POSIX retries short writes, so the number of injected EIOs is implementation dependent.
+    CHK_TRUE(fault == ManifestFault::Write ? manifest_hits > 1 : manifest_hits == 1);
+    if (fault != ManifestFault::BackupSync) {
+        CHK_EQ(initial, std::filesystem::file_size(backup));
+    }
+    const auto retired = path + "/log0000_00000000";
+    for (unsigned i = 0; i < 1000 && TestSuite::exist(retired); ++i) usleep(10000);
+    CHK_FALSE(TestSuite::exist(retired));
+    const auto interrupted = path + "_interrupted";
+    CHK_Z(TestSuite::copyfile(path, interrupted));
+    CHK_Z(db->sync(true));
+    CHK_TRUE(std::filesystem::file_size(primary) < initial);
+    CHK_EQ(std::filesystem::file_size(primary), std::filesystem::file_size(backup));
+    const auto repaired = path + "_repaired";
+    CHK_Z(TestSuite::copyfile(path, repaired));
+    CHK_Z(jungle::DB::close(db));
+
+    for (const auto& copy : {interrupted, repaired}) {
+        // A failed backup may still have valid bytes in the page cache.
+        // Ensure it cannot conceal a bad primary in a successful operation.
+        if (backup_only || copy == repaired) {
+            CHK_TRUE(std::filesystem::remove(copy + "/log0000_manifest.bak"));
+        }
+        CHK_Z(jungle::DB::open(&db, copy, config));
+        for (auto key : {"a", "b"}) {
+            jungle::SizedBuf value;
+            jungle::SizedBuf::Holder holder(value);
+            CHK_Z(db->get(key, value));
+            CHK_EQ(std::string(*key == 'a' ? "first" : "second"), value.toString());
+        }
+        CHK_Z(jungle::DB::close(db));
+    }
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 /** Exercise marker rotation, independent puts and reads, failed materialization,
  * old-manifest recovery, and successful retry without additional client traffic. */
 int deferred_header_test() {
@@ -1273,6 +1384,15 @@ int main(int argc, char** argv) {
 
     //ts.options.printTestMessage = true;
 #ifdef __linux__
+    for (bool deferred : {false, true}) {
+        const std::string prefix = deferred ? "manifest shrink recovery deferred " :
+                                              "manifest shrink recovery eager ";
+        ts.doTest(prefix + "truncate", manifest_shrink_test, deferred, ManifestFault::Shrink);
+        ts.doTest(prefix + "write", manifest_shrink_test, deferred, ManifestFault::Write);
+        ts.doTest(prefix + "sync", manifest_shrink_test, deferred, ManifestFault::Sync);
+        ts.doTest(prefix + "backup truncate", manifest_shrink_test, deferred, ManifestFault::BackupShrink);
+        ts.doTest(prefix + "backup sync", manifest_shrink_test, deferred, ManifestFault::BackupSync);
+    }
     ts.doTest("deferred header creation and recovery", deferred_header_test);
     ts.doTest("retry partial POSIX log sync", retry_partial_log_sync_test);
 #endif

@@ -909,7 +909,7 @@ Status LogManifest::writeManifest(SizedBuf& mani_buf,
     bool need_truncate = !lenCachedManifest || lenCachedManifest > ss.pos();
 
     if (lenCachedManifest) {
-        uint32_t min_len = std::min(cachedManifest.size, (uint32_t)ss.pos());
+        uint32_t min_len = std::min<size_t>(lenCachedManifest, ss.pos());
 
         // FIXME: It will be a bit faster if we compare 8-byte chunk.
         for (size_t ii = 0; ii < min_len; ++ii) {
@@ -920,14 +920,20 @@ Status LogManifest::writeManifest(SizedBuf& mani_buf,
         }
     }
 
-    if (ss.pos() > first_diff_pos) {
-        EP( fOps->pwrite( mFile,
-                          mani_buf.data + first_diff_pos,
-                          ss.pos() - first_diff_pos,
-                          first_diff_pos ) );
+    // A short write can change the file even when pwrite returns an error.
+    // Until the primary is complete, retries must rewrite and truncate it in
+    // full. A zero first_diff_pos also forces a full backup on that retry.
+    lenCachedManifest = 0;
+    EP( fOps->pwrite( mFile,
+                      mani_buf.data + first_diff_pos,
+                      ss.pos() - first_diff_pos,
+                      first_diff_pos ) );
+    if (need_truncate) {
+        EP( fOps->ftruncate(mFile, ss.pos()) );
     }
-    _log_trace(myLog, "new buffer size %zu, cached %zu, first diff %zu",
-               ss.pos(), lenCachedManifest, first_diff_pos);
+    if (call_fsync) {
+        EP( fOps->fsync(mFile) );
+    }
 
     while (ss.pos() > cachedManifest.size) {
         size_t new_size = cachedManifest.size * 2;
@@ -939,40 +945,16 @@ Status LogManifest::writeManifest(SizedBuf& mani_buf,
     memcpy(cachedManifest.data, mani_buf.data, ss.pos());
     lenCachedManifest = ss.pos();
 
-    // Should truncate tail.
-    if (need_truncate) {
-        fOps->ftruncate(mFile, ss.pos());
-    }
-
+    // A durable primary is sufficient for this call. Refresh the backup
+    // only after primary success, and retry failed backups in full.
     bool backup_done = false;
     if (call_fsync) {
-        s = fOps->fsync(mFile);
-
-        if (s) {
-            // WARNING:
-            //   We should update backup file only when the original manifest
-            //   file is synced. If not, there can be a possibility that
-            //   both files are corrupted at the same time.
-
-            // After success, make a backup file one more time,
-            // using the latest data.
-            // Same as above, tolerate backup failure.
-            Status s_backup = BackupRestore::backup
-                              ( fOps, &mBackupFile, mFileName, mani_buf,
-                                ss.pos(),
-                                fullBackupRequired ? 0 : first_diff_pos,
-                                call_fsync );
-            if (s_backup) {
-                backup_done = true;
-            }
-        }
+        backup_done = BackupRestore::backup(
+            fOps, &mBackupFile, mFileName, mani_buf, ss.pos(),
+            fullBackupRequired ? 0 : first_diff_pos, true ).ok();
     }
-
-    // If backup file is not synced with `cachedManifest` this time,
-    // we should set this value to `true` so as to write the
-    // entire date next time.
     fullBackupRequired = !backup_done;
-    return s;
+    return Status();
 }
 
 Status LogManifest::issueLogFileNumber(uint64_t& new_log_file_number) {
