@@ -293,8 +293,8 @@ private:
     // Parent log manager.
     LogMgr* logMgr;
 
-    // Current file size.
-    uint64_t fileSize;
+    /** Sync publishes the current size for the independent writer's rotation check. */
+    std::atomic<uint64_t> fileSize;
 
     // Offset of a failed POSIX flush.
     // A retry must rewind here before appending again.

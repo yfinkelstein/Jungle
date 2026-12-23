@@ -554,7 +554,7 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
         _log_warn(myLog,
                   "flush into pre-exist file %s %ld, size %ld, "
                   "checking file integrity... ",
-                  filename.c_str(), logFileNum, fileSize);
+                  filename.c_str(), logFileNum, fileSize.load());
         if (!fileSize) {
             // If file is empty, treat it as new created file.
             integrity = IntegrityTypes::VALID;
@@ -600,7 +600,7 @@ Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
             _log_err(myLog,
                      "integrity check of file %s %ld, size %ld, "
                      "result CORRUPTED, msg %s",
-                     filename.c_str(), logFileNum, fileSize,
+                     filename.c_str(), logFileNum, fileSize.load(),
                      message.c_str());
         }
     }
