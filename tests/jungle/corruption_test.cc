@@ -535,6 +535,7 @@ int restore_from_backup_log_manifest() {
     return 0;
 }
 
+/** Verify checksum propagation for initial and later records, including stack-backed snapshot reads. */
 int table_file_corruption_test(size_t failing_idx) {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -546,7 +547,7 @@ int table_file_corruption_test(size_t failing_idx) {
     jungle::DBConfig config;
     TEST_CUSTOM_DB_CONFIG(config);
 
-    // Without this flag, iterators will crash upon corruption.
+    // Exercise heap-backed reads first and stack-backed reads after reopening.
     config.safeMode = true;
 
     CHK_Z(jungle::DB::open(&db, filename, config));
@@ -620,7 +621,7 @@ int table_file_corruption_test(size_t failing_idx) {
         CHK_EQ(jungle::Status::CHECKSUM_ERROR, s.getValue());
     }
 
-    // Iterator (without safe mode, it will crash).
+    // Heap-backed iterator.
     jungle::Iterator itr;
     s = itr.init(db, jungle::SizedBuf(), jungle::SizedBuf());
     if (failing_idx == 2) {
@@ -660,7 +661,17 @@ int table_file_corruption_test(size_t failing_idx) {
         }
     }
 
-    // Close.
+    CHK_Z(jungle::DB::close(db));
+    config.safeMode = false;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    jungle::DB* snapshot = nullptr;
+    CHK_Z(db->openSnapshot(&snapshot));
+    jungle::Iterator pinned;
+    const std::string damaged = "key" + TestSuite::lzStr(6, failing_idx);
+    CHK_EQ(jungle::Status::CHECKSUM_ERROR,
+           pinned.init(snapshot, jungle::SizedBuf(damaged)).getValue());
+    CHK_Z(pinned.close());
+    CHK_Z(jungle::DB::close(snapshot));
     CHK_Z(jungle::DB::close(db));
     CHK_Z(jungle::shutdown());
 

@@ -119,7 +119,6 @@ Status TableMgr::splitTableItr(TableInfo* victim_table) {
               EXP_SIZE);
 
     TableFile::Iterator* itr = new TableFile::Iterator();
-    EP( itr->init(nullptr, victim_table->file, empty_key, empty_key) );
 
     std::vector<uint64_t> offsets;
     // Reserve 10% more headroom, just in case.
@@ -128,6 +127,7 @@ Status TableMgr::splitTableItr(TableInfo* victim_table) {
 
    try {
     if (level == 1) numL1Compactions.fetch_add(1);
+    TC( itr->init(nullptr, victim_table->file, empty_key, empty_key) );
 
     uint64_t cur_docs_acc = 0;
     uint64_t cur_size_acc = 0, total_size = 0;
@@ -208,7 +208,8 @@ Status TableMgr::splitTableItr(TableInfo* victim_table) {
                 }
             }
 
-        } while (itr->next().ok());
+        } while ((s = itr->next()).ok());
+        if (s != Status::OUT_OF_RANGE) throw s;
 
         itr->close();
         DELETE(itr);
@@ -506,7 +507,8 @@ Status TableMgr::mergeLevel(const CompactOptions& options,
         target_table->file->setSingle(key_hash_val, rec_out, offset_out,
                                       false, level + 1 == num_levels);
         total_count++;
-    } while (itr->next().ok());
+    } while ((s = itr->next()).ok());
+    if (s != Status::OUT_OF_RANGE) throw s;
     itr->close();
     delete itr;
 
@@ -709,7 +711,8 @@ Status TableMgr::fixTable(const CompactOptions& options,
         target_table->file->setSingle(key_hash_val, rec_out, offset_out,
                                       false, level + 1 == num_levels, true);
 
-    } while (itr->next().ok());
+    } while ((s = itr->next()).ok());
+    if (s != Status::OUT_OF_RANGE) throw s;
     itr->close();
     delete itr;
 

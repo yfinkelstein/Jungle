@@ -63,8 +63,9 @@ Status TableMgr::Iterator::addTableItr(DB* snap_handle, TableInfo* t_info) {
                                  ? (ItrItem::cmpSeq)
                                  : (ItrItem::cmpKey);
         avl_insert(&curWindow, &ctx->an, cmp_func);
-    } else if (s == Status::CHECKSUM_ERROR || s == Status::FILE_CORRUPTION) {
-        // Intolerable error.
+    } else if ((type == BY_KEY && s != Status::OUT_OF_RANGE) ||
+               s == Status::CHECKSUM_ERROR || s == Status::FILE_CORRUPTION) {
+        // A missing initial record is benign only for an empty interval.
         return s;
     }
     return Status::OK;
@@ -306,6 +307,12 @@ Status TableMgr::Iterator::next() {
             if ( type == BY_KEY &&
                  cmpSizedBuf(item->lastRec.kv.key, cur_key) > 0 ) break;
             s = item->tItr->next();
+            if (type == BY_KEY && !s && s != Status::OUT_OF_RANGE) {
+                // Keep the existing contract: the next get() reports a failed landing.
+                fatalError = s;
+                cur_key.free();
+                return Status();
+            }
         }
 
         if (s) {
@@ -313,23 +320,19 @@ Status TableMgr::Iterator::next() {
             item->flags = ItrItem::none;
             item->lastRec.free();
             s = item->tItr->get(item->lastRec);
+            if (!s && (type == BY_KEY || s == Status::CHECKSUM_ERROR ||
+                       s == Status::FILE_CORRUPTION)) {
+                // Never compare a failed read or let another source hide the error.
+                fatalError = s;
+                cur_key.free();
+                return Status();
+            }
 
             avl_cmp_func* cmp_func = (type == BY_SEQ)
                                      ? (ItrItem::cmpSeq)
                                      : (ItrItem::cmpKey);
             avl_insert(&curWindow, &item->an, cmp_func);
             cursor = avl_first(&curWindow);
-
-            if (s == Status::CHECKSUM_ERROR || s == Status::FILE_CORRUPTION) {
-                // Intolerable error.
-                fatalError = s;
-                cur_key.free();
-
-                // To make next `get()` call return error,
-                // return this function without error.
-                return Status();
-            }
-
         } else {
             item->flags |= ItrItem::no_more_next;
             cursor = avl_next(&item->an);

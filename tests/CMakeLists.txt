@@ -74,6 +74,17 @@ unit_test(NAME corruption_test SOURCES ${TEST_DIR}/jungle/corruption_test.cc)
 
 unit_test(NAME compaction_test SOURCES ${TEST_DIR}/jungle/compaction_test.cc)
 
+# Only this test executable intercepts the ForestDB iterator call.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT BUILD_SHARED_LIBS)
+    include(CheckLinkerFlag)
+    set(COMPACTION_TEST_WRAP_OPTION "LINKER:--wrap=fdb_iterator_next")
+    check_linker_flag(CXX "${COMPACTION_TEST_WRAP_OPTION}" COMPACTION_TEST_CAN_WRAP_ITERATOR)
+    if(COMPACTION_TEST_CAN_WRAP_ITERATOR)
+        target_link_options(compaction_test PRIVATE "${COMPACTION_TEST_WRAP_OPTION}")
+        target_compile_definitions(compaction_test PRIVATE COMPACTION_TEST_CAN_WRAP_ITERATOR)
+    endif()
+endif()
+
 unit_test(NAME level_extension_test SOURCES ${TEST_DIR}/jungle/level_extension_test.cc)
 
 unit_test(NAME log_reclaim_test SOURCES ${TEST_DIR}/jungle/log_reclaim_test.cc)

@@ -22,6 +22,39 @@ limitations under the License.
 
 #include <stdio.h>
 
+#ifdef COMPACTION_TEST_CAN_WRAP_ITERATOR
+#include "table_file.h"
+
+#include <set>
+
+namespace {
+
+/** Tracks whether the test's next iterator advance should return an I/O error. */
+enum class IteratorReadFault {
+    INACTIVE,
+    WAITING_FOR_RECORD,
+    ARMED,
+    INJECTED,
+};
+
+/** Limits the fault to the thread executing the foreground compaction. */
+thread_local IteratorReadFault iterator_read_fault = IteratorReadFault::INACTIVE;
+
+} // namespace
+
+/** Resolves to the original ForestDB iterator advance in this test's link. */
+extern "C" fdb_status __real_fdb_iterator_next(fdb_iterator* iterator);
+
+/** Returns one synthetic read error after arming, and otherwise advances normally. */
+extern "C" fdb_status __wrap_fdb_iterator_next(fdb_iterator* iterator) {
+    if (iterator_read_fault == IteratorReadFault::ARMED) {
+        iterator_read_fault = IteratorReadFault::INJECTED;
+        return FDB_RESULT_READ_FAIL;
+    }
+    return __real_fdb_iterator_next(iterator);
+}
+#endif
+
 namespace compaction_test {
 
 int single_thread_test() {
@@ -1202,6 +1235,94 @@ int merge_compaction_cancel_recompact_test() {
     return 0;
 }
 
+#ifdef COMPACTION_TEST_CAN_WRAP_ITERATOR
+/** Checks failure, manifest ownership, and reopening after an L0 iterator read error. */
+int compaction_iterator_read_failure_test(bool merge) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+
+    jungle::GlobalConfig global_config;
+    global_config.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global_config));
+
+    std::string destination;
+    bool destination_opened = false;
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config)
+    config.numL0Partitions = 1;
+    config.nextLevelExtension = false;
+    config.fastIndexScan = false;
+    /** Arms the fault for the first kept record on this compaction thread. */
+    config.compactionCbFunc = [&](const jungle::CompactionCbParams&) {
+        if (iterator_read_fault == IteratorReadFault::WAITING_FOR_RECORD) {
+            destination_opened = jungle::FileMgr::exist(destination);
+            iterator_read_fault = IteratorReadFault::ARMED;
+        }
+        return jungle::CompactionCbDecision::KEEP;
+    };
+
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+
+    const size_t num_keys_per_table = 8;
+    CHK_Z(_set_keys(db, 0, num_keys_per_table, 1, "k%06zu", "v%06zu"));
+    CHK_Z(db->sync(false));
+    CHK_Z(db->flushLogs(jungle::FlushOptions()));
+
+    jungle::CompactOptions options;
+    size_t num_keys = num_keys_per_table;
+    if (merge) {
+        // The first compaction creates the existing compacted table and a writable table.
+        CHK_Z(db->compactL0(options, 0));
+        num_keys += num_keys_per_table;
+        CHK_Z(_set_keys(db, num_keys_per_table, num_keys, 1, "k%06zu", "v%06zu"));
+        CHK_Z(db->sync(false));
+        CHK_Z(db->flushLogs(jungle::FlushOptions()));
+    }
+
+    jungle::DBStatsOptions stats_options;
+    stats_options.getTableHierarchy = true;
+    jungle::DBStats before;
+    CHK_Z(db->getStats(before, stats_options));
+    const auto& sources = before.tableHierarchy.at(0);
+    CHK_EQ(merge ? size_t(2) : size_t(1), sources.size());
+
+    // L0 first creates a replacement writable table, then allocates the scratch file.
+    const uint64_t destination_number = before.maxTableIndex + 2;
+    destination = jungle::TableFile::getTableFileName(filename, 0, destination_number);
+
+    iterator_read_fault = IteratorReadFault::WAITING_FOR_RECORD;
+    const jungle::Status status = db->compactL0(options, 0);
+    const bool fault_injected = iterator_read_fault == IteratorReadFault::INJECTED;
+    iterator_read_fault = IteratorReadFault::INACTIVE;
+    CHK_TRUE(destination_opened);
+    CHK_TRUE(fault_injected);
+    CHK_EQ(jungle::Status::ERROR, status.getValue());
+
+    jungle::DBStats after;
+    CHK_Z(db->getStats(after, stats_options));
+    std::set<uint64_t> remaining_tables;
+    for (const auto& table : after.tableHierarchy.at(0)) {
+        remaining_tables.insert(table.tableIdx);
+    }
+    for (const auto& source : sources) {
+        CHK_EQ(size_t(1), remaining_tables.count(source.tableIdx));
+    }
+    CHK_EQ(size_t(0), remaining_tables.count(destination_number));
+
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_FALSE(jungle::FileMgr::exist(destination));
+    CHK_FALSE(jungle::FileMgr::exist(destination + ".bf"));
+    CHK_Z(_get_keys(db, 0, num_keys, 1, "k%06zu", "v%06zu"));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+#endif
+
 int newest_value_after_compaction_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1378,6 +1499,12 @@ int main(int argc, char** argv) {
 
     ts.doTest("merge-compaction cancel recompact test",
               merge_compaction_cancel_recompact_test);
+
+#ifdef COMPACTION_TEST_CAN_WRAP_ITERATOR
+    ts.doTest("compaction iterator read failure",
+              compaction_iterator_read_failure_test,
+              TestRange<bool>({false, true}));
+#endif
 
     ts.doTest("newest value after compaction test",
               newest_value_after_compaction_test);

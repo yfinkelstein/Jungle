@@ -65,6 +65,7 @@ struct LogFileInfo {
         return 0;
     }
 
+    /** Order equal starts by file number so a recovered empty log precedes its replacement. */
     static int cmpBySeq(skiplist_node *a, skiplist_node *b, void *aux) {
         LogFileInfo *aa, *bb;
         aa = _get_entry(a, LogFileInfo, snodeBySeq);
@@ -72,6 +73,8 @@ struct LogFileInfo {
 
         if (aa->startSeq < bb->startSeq) return -1;
         if (aa->startSeq > bb->startSeq) return 1;
+        if (aa->logFileNum < bb->logFileNum) return -1;
+        if (aa->logFileNum > bb->logFileNum) return 1;
         return 0;
     }
 
