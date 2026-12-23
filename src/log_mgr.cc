@@ -497,7 +497,8 @@ Status LogMgr::cloneManifest(DB* snap_handle,
 }
 
 /**
- * Publish a new log only after its header has been written successfully.
+ * External redo permits a memory-only tail until maintenance persists its header.
+ * All other stores require the header before publishing the new file number.
  */
 Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
                              LogFileInfoGuard& new_log_file_info)
@@ -532,16 +533,17 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
                                     ? last_seq + 1
                                     : (db_config->logSectionOnly ? 1 : 0);
         if (!valid_number(start_seqnum)) return Status::INVALID_SEQNUM;
+        const bool deferred = db_config->deferRegularRotation();
         s = l_new_file->create( l_filename,
                                 db_config->directIoOpt.enabled
                                     && FileOps::supportDirectIO()
                                 ? opt.fDirectOps : opt.fOps,
                                 new_log_num,
-                                start_seqnum );
+                                start_seqnum, deferred );
         if (s) s = mani->addNewLogFile(new_log_num, l_new_file.get(), start_seqnum);
         if (!s) {
             l_new_file.reset();
-            opt.fOps->remove(l_filename);
+            if (!deferred) opt.fOps->remove(l_filename);
             return s;
         }
         l_new_file.release();
@@ -552,8 +554,9 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
         _log_info(myLog, "moved to a new log file %ld, start seq %s",
                   new_log_num, _seq_str(start_seqnum).c_str());
 
-        if (!db_config->skipManifestSync) {
-            // Sync manifest file.
+        // An external redo source can rebuild unsynced regular LSM writes.
+        // Leave the manifest to sync, keeping its I/O off the writer lock.
+        if (!db_config->skipManifestSync && !deferred) {
             mani->store(false);
         }
 
@@ -1432,6 +1435,15 @@ Status LogMgr::flush(const FlushOptions& options,
 
     DBMgr* dbm = DBMgr::getWithoutInit();
     const DBConfig* db_config = getDbConfig();
+    // A deferred manifest ends at lastSyncedLog. Do not let a concurrent
+    // table flush retire that file while sync serializes the inventory.
+    // Follow rollback and close order (sync then flush). Neither writer
+    // admission nor snapshot acquisition takes these maintenance guards.
+    OpSemaWrapper sync_guard(&syncSema, db_config->serializeMultiThreadedLogFlush);
+    const bool deferred = db_config->deferRegularRotation();
+    if (deferred && !sync_guard.acquire()) {
+        return Status::OPERATION_IN_PROGRESS;
+    }
     OpSemaWrapper ow(&flushSema, db_config->serializeMultiThreadedLogFlush);
     if (!ow.acquire()) {
         _log_debug(myLog, "Flush skipped. Other thread is working on it.");
@@ -1520,6 +1532,14 @@ Status LogMgr::flush(const FlushOptions& options,
             // Already flushed. Do nothing.
             return Status::ALREADY_FLUSHED;
         }
+    }
+
+    // A direct table flush can outrun sync. Materialize the file that
+    // survives retirement before advancing its durable sequence bounds.
+    if (deferred && options.beyondLastSync) {
+        LogFileInfoGuard tail(mani->getLogFileInfoP(ln_to));
+        if (tail.empty() || tail->isRemoved()) return Status::LOG_FILE_NOT_FOUND;
+        EP( tail->file->ensureHeader() );
     }
 
     uint64_t num_records_flushed = 0;

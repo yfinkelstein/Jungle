@@ -688,6 +688,16 @@ public:
      * using sequence iterator. Otherwise, some data may not be accessible.
      */
     bool useSequenceIndex;
+
+    /** Regular LSM callers retaining durable external redo may rotate in memory.
+     * The next sync or table flush materializes its retained files before persisting
+     * their inventory. The caller must retain redo through a successful barrier. */
+    bool deferRotationManifestForExternalRedo = false;
+
+    /** Keep provisioning, log-only stores and skipped-manifest configurations eager. */
+    bool deferRegularRotation() const {
+        return deferRotationManifestForExternalRedo && !logSectionOnly && !skipManifestSync;
+    }
 };
 
 class GlobalConfig {

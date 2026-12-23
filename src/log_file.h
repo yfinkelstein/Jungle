@@ -51,10 +51,20 @@ public:
 
     uint64_t getLastAcc();
 
+    /** Initialize a numbered tail. Only externally replayable regular rotations may defer its header. */
     Status create(const std::string& _filename,
                   FileOps* _f_ops,
                   const uint64_t log_file_num,
-                  const uint64_t start_seq_num);
+                  const uint64_t start_seq_num,
+                  bool defer_header = false);
+
+    /** Under sync exclusion, materialize a reserved tail before it can enter a persisted inventory.
+     * Failures leave the memtable intact and the unpublished header retryable. */
+    Status ensureHeader();
+
+    /** Sample only during serialized inventory persistence, never on a foreground read. */
+    bool headerPending() const { return pendingHeader; }
+
     Status load(const std::string& _filename,
                 FileOps* _f_ops,
                 uint64_t log_file_num,
@@ -293,8 +303,11 @@ private:
     // Parent log manager.
     LogMgr* logMgr;
 
-    // Current file size.
-    uint64_t fileSize;
+    /** Sync publishes the current size for the independent writer's rotation check. */
+    std::atomic<uint64_t> fileSize;
+
+    /** Set before registration. Only serialized maintenance clears it after a complete header. */
+    bool pendingHeader = false;
 
     // Offset of a failed POSIX flush.
     // A retry must rewind here before appending again.
