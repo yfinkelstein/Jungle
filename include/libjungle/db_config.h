@@ -689,10 +689,15 @@ public:
      */
     bool useSequenceIndex;
 
-    /** Regular LSM callers with durable external redo may defer rotation
-     * metadata until sync. Explicit sync still persists the manifest.
-     * Ignored for log-only databases and when skipManifestSync is set. */
+    /** Regular LSM callers retaining durable external redo may rotate in memory.
+     * The next sync or table flush materializes its retained files before persisting
+     * their inventory. The caller must retain redo through a successful barrier. */
     bool deferRotationManifestForExternalRedo = false;
+
+    /** Keep provisioning, log-only stores and skipped-manifest configurations eager. */
+    bool deferRegularRotation() const {
+        return deferRotationManifestForExternalRedo && !logSectionOnly && !skipManifestSync;
+    }
 };
 
 class GlobalConfig {

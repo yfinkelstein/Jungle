@@ -134,13 +134,14 @@ uint64_t LogFile::getLastAcc() {
 }
 
 /**
- * Create a new log header, replacing a previous unregistered file only after
- * unlink succeeds.
+ * Allocate the in-memory sequence range before registration. Provisioning,
+ * log-only stores and ordinary databases still create the header eagerly.
  */
 Status LogFile::create(const std::string& _filename,
                        FileOps* _f_ops,
                        const uint64_t log_file_num,
-                       const uint64_t start_seq_num)
+                       const uint64_t start_seq_num,
+                       bool defer_header)
 {
     if (mTable) return Status::ALREADY_INITIALIZED;
 
@@ -149,13 +150,6 @@ Status LogFile::create(const std::string& _filename,
     logFileNum = log_file_num;
     Status s;
 
-    if (fOps->exist(filename)) {
-        // Previous file exists, which means that there is a legacy log file.
-        // We should overwrite it.
-        _log_warn(myLog, "file %s already exists, remove it", filename.c_str());
-        EP( fOps->remove(filename) );
-    }
-
     // New created file is valid
     integrity = IntegrityTypes::VALID;
 
@@ -163,6 +157,24 @@ Status LogFile::create(const std::string& _filename,
     mTable = new MemTable(this);
     mTable->setLogger(myLog);
     EP( mTable->init(start_seq_num) );
+
+    pendingHeader = true;
+    return defer_header ? Status() : ensureHeader();
+}
+
+/** Retry from an empty file after any partial header. No manifest may yet reference this number. */
+Status LogFile::ensureHeader() {
+    if (!pendingHeader) return Status();
+    Status s;
+    if (fHandle) {
+        EP( closeFHandle() );
+    }
+    if (fOps->exist(filename)) {
+        // Previous file exists, which means that there is a legacy log file.
+        // We should overwrite it.
+        _log_warn(myLog, "file %s already exists, remove it", filename.c_str());
+        EP( fOps->remove(filename) );
+    }
 
     // Prepend footer and version
     if (!fHandle) {
@@ -184,6 +196,7 @@ Status LogFile::create(const std::string& _filename,
     if (okToCloseFHandle()) {
         EP( closeFHandle() );
     }
+    pendingHeader = false;
     touch();
 
     return Status();
@@ -500,6 +513,10 @@ Status LogFile::getPrefix(const uint64_t chk,
  */
 Status LogFile::flushMemTable(uint64_t upto, uint64_t& flushed_seq_out) {
    touch();
+   if (pendingHeader) {
+       Status s;
+       EP( ensureHeader() );
+   }
    // Skip unnecessary flushing
    if (immutable && !fHandle && isSynced() && unfinishedAppendOffset < 0) {
        _log_debug(myLog,

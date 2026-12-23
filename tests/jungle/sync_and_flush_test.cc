@@ -33,6 +33,33 @@ limitations under the License.
 #include <sys/wait.h>
 #include <unistd.h>
 
+/** Coordinate one interrupted 12-byte log header write in a private POSIX database. */
+struct HeldHeader {
+    /** Signal when the maintenance thread enters the header write. */
+    std::promise<void> entered;
+    /** Release after observing concurrent foreground progress or the bounded timeout. */
+    std::promise<void> release;
+};
+
+/** Non-owning interception scope on the test's single sync thread only. */
+static thread_local HeldHeader* held_header = nullptr;
+
+/** Forward ordinary writes. For the selected header, persist four bytes then fail the remainder. */
+extern "C" ssize_t pwrite(int fd, const void* data, size_t size, off_t offset) {
+    using Write = ssize_t (*)(int, const void*, size_t, off_t);
+    static auto real_write = reinterpret_cast<Write>(dlsym(RTLD_NEXT, "pwrite"));
+    if (held_header && offset == 0 && size == 12) {
+        held_header->entered.set_value();
+        held_header->release.get_future().wait_for(std::chrono::seconds(10));
+        return real_write(fd, data, 4, offset);
+    }
+    if (held_header && offset == 4 && size == 8) {
+        errno = ENOSPC;
+        return -1;
+    }
+    return real_write(fd, data, size, offset);
+}
+
 // Fail `ftruncate` while set, to block the rewind of a partial append.
 static std::atomic<bool> fail_ftruncate(false);
 
@@ -51,6 +78,90 @@ extern "C" int ftruncate(int fd, off_t length) {
 namespace sync_and_flush_test {
 
 #ifdef __linux__
+/** Exercise marker rotation, independent puts and reads, failed materialization,
+ * old-manifest recovery, and successful retry without additional client traffic. */
+int deferred_header_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.directIoOpt.enabled = false;
+    config.deferRotationManifestForExternalRedo = true;
+    config.serializeMultiThreadedLogFlush = true;
+    config.maxEntriesInLogFile = 1;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_TRUE(TestSuite::exist(path + "/log0000_00000000"));
+    CHK_Z(db->set(jungle::KV("key", "before")));
+    CHK_Z(db->sync(true));
+    CHK_Z(db->set(jungle::KV("\x01", "stamp")));
+    const auto header = path + "/log0000_00000001";
+    CHK_FALSE(TestSuite::exist(header));
+
+    HeldHeader gate;
+    /** Only this worker intercepts its first materialization attempt. */
+    auto syncing = std::async(std::launch::async, [&] {
+        held_header = &gate;
+        auto status = db->sync(true);
+        held_header = nullptr;
+        return status;
+    });
+    CHK_TRUE(gate.entered.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+    CHK_Z(db->set(jungle::KV("key", "after")));
+    CHK_FALSE(TestSuite::exist(path + "/log0000_00000002"));
+    /** Verify logical contents independently of file numbering. */
+    auto verify = [](jungle::DB* reader, const std::string& key, const std::string& expected) {
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder holder(value);
+        CHK_Z(reader->get(key, value));
+        CHK_EQ(expected, value.toString());
+        return 0;
+    };
+    jungle::DB* snap = nullptr;
+    CHK_Z(db->openSnapshot(&snap));
+    CHK_Z(verify(snap, "key", "after"));
+    CHK_Z(verify(snap, "\x01", "stamp"));
+    CHK_Z(jungle::DB::close(snap));
+    CHK_TRUE(syncing.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    gate.release.set_value();
+    CHK_FALSE(syncing.get().ok());
+    CHK_EQ(4, std::filesystem::file_size(header));
+    uint64_t synced = 0;
+    CHK_Z(db->getLastSyncedSeqNum(synced));
+    CHK_EQ(1, synced);
+    const auto failed = path + "_failed";
+    CHK_Z(TestSuite::copyfile(path, failed));
+    CHK_Z(db->sync(true));
+    CHK_Z(db->getLastSyncedSeqNum(synced));
+    CHK_EQ(3, synced);
+    // A quiet database can rotate and persist a later stamp without another foreground write.
+    CHK_Z(db->set(jungle::KV("\x01", "quiet")));
+    CHK_FALSE(TestSuite::exist(path + "/log0000_00000003"));
+    CHK_Z(db->sync(true));
+    CHK_Z(db->getLastSyncedSeqNum(synced));
+    CHK_EQ(4, synced);
+    const auto complete = path + "_complete";
+    CHK_Z(TestSuite::copyfile(path, complete));
+    CHK_Z(jungle::DB::close(db));
+
+    // Both pre-close copies must be readable by the ordinary eager path.
+    config.deferRotationManifestForExternalRedo = false;
+    CHK_Z(jungle::DB::open(&db, failed, config));
+    CHK_Z(verify(db, "key", "before"));
+    CHK_FALSE(TestSuite::exist(failed + "/log0000_00000001"));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, complete, config));
+    CHK_Z(verify(db, "key", "after"));
+    CHK_Z(verify(db, "\x01", "quiet"));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 /**
  * Force a partial POSIX log write, retry sync,
  * then reopen a copy taken before closing the writer.
@@ -1162,6 +1273,7 @@ int main(int argc, char** argv) {
 
     //ts.options.printTestMessage = true;
 #ifdef __linux__
+    ts.doTest("deferred header creation and recovery", deferred_header_test);
     ts.doTest("retry partial POSIX log sync", retry_partial_log_sync_test);
 #endif
     ts.doTest("async flush test", async_flush_test);

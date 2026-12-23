@@ -789,9 +789,7 @@ Status LogManifest::storeInternal(bool call_fsync) {
     // Last flushed log file number, 8 bytes
     // Last synced log file number,  8 bytes
     // Number of log files,          4 bytes
-    const DBConfig* config = logMgr->getDbConfig();
-    const bool deferred = config->deferRotationManifestForExternalRedo &&
-                          !config->logSectionOnly && !config->skipManifestSync;
+    const bool deferred = logMgr->getDbConfig()->deferRegularRotation();
     uint32_t num_log_files = skiplist_get_size(&logFiles);
     // Only the synced prefix has physical records after a crash. Advertising
     // later empty files makes recovery start above unsynced sequence gaps.
@@ -821,6 +819,10 @@ Status LogManifest::storeInternal(bool call_fsync) {
         // A rotation publishes its file before advancing the high-water mark.
         // Never include rows beyond the header's published prefix.
         if (deferred && info->logFileNum > high) break;
+        if (deferred && info->file->headerPending()) {
+            skiplist_release_node(cursor);
+            return Status::LOG_NOT_SYNCED;
+        }
         ++written;
         LogFile* l_file = info->file;
 
