@@ -17,6 +17,8 @@ limitations under the License.
 #include "jungle_test_common.h"
 
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <list>
 #include <vector>
 
@@ -973,6 +975,96 @@ int older_sync_preserves_newer_flush_test() {
     return 0;
 }
 
+/**
+ * Pause a sync after fsync of file 0, before publishing its manifest. A writer
+ * must rotate and expose file 1 to a snapshot while the sync is held. The
+ * automatic flush path must not retire file 0 until its sync has finished.
+ * Reopen a copy made before close to verify the subsequent durable flush.
+ */
+int deferred_rotation_flush_test(bool serialized) {
+    std::string filename;
+    TEST_SUITE_PREPARE_PATH(filename);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.maxEntriesInLogFile = 2;
+    config.deferRotationManifestForExternalRedo = true;
+    config.serializeMultiThreadedLogFlush = serialized;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, filename, config));
+    CHK_Z(db->set(jungle::KV("a", "before")));
+    CHK_Z(db->set(jungle::KV("b", "stable")));
+    jungle::DB* pinned = nullptr;
+    CHK_Z(db->openSnapshot(&pinned));
+    /** Validate exact values on pinned snapshots and the reopened image. */
+    auto verify = [](jungle::DB* reader, const std::string& key, const std::string& expected) {
+        jungle::SizedBuf value;
+        jungle::SizedBuf::Holder holder(value);
+        CHK_Z(reader->get(key, value));
+        CHK_EQ(expected, value.toString());
+        return 0;
+    };
+    jungle::FlushOptions flush;
+    flush.beyondLastSync = true;
+    jungle::DebugParams debug;
+    std::promise<void> held, resume;
+    auto released = resume.get_future();
+    /** Hold the real sync operation with a bounded wait so lock regressions fail the test. */
+    debug.afterMemTableFlushCb = [&](const jungle::DebugParams::GenericCbParams&) {
+        held.set_value();
+        released.wait_for(std::chrono::seconds(10));
+    };
+    jungle::DB::setDebugParams(debug);
+    jungle::DB::enableDebugCallbacks(true);
+    /** Execute the normal checkpoint persistence on a separate thread. */
+    auto syncing = std::async(std::launch::async, [db] { return db->sync(true); });
+    const auto ready = held.get_future().wait_for(std::chrono::seconds(5));
+    CHK_TRUE(ready == std::future_status::ready);
+    CHK_Z(db->set(jungle::KV("a", "after")));
+    jungle::DB* latest = nullptr;
+    CHK_Z(db->openSnapshot(&latest));
+    CHK_Z(verify(pinned, "a", "before"));
+    CHK_Z(verify(latest, "a", "after"));
+    CHK_TRUE(syncing.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    // The non-waiting mode reports the admission decision deterministically.
+    // In serialized mode let a separate flusher wait for the checkpoint.
+    std::future<jungle::Status> waiting;
+    jungle::Status overlap;
+    if (serialized) {
+        /** Use the same beyond-last-sync path as the regular LSM flusher. */
+        waiting = std::async(std::launch::async, [db, flush] { return db->flushLogs(flush); });
+    } else {
+        overlap = db->flushLogs(flush);
+    }
+    resume.set_value();
+    const auto synced = syncing.get();
+    jungle::DB::enableDebugCallbacks(false);
+    jungle::DB::setDebugParams(jungle::DebugParams{});
+    CHK_Z(synced);
+    if (serialized) {
+        CHK_Z(waiting.get());
+    } else {
+        CHK_EQ(jungle::Status::OPERATION_IN_PROGRESS, overlap.getValue());
+        CHK_Z(db->flushLogs(flush));
+    }
+    const std::string clone = filename + "_clone";
+    // Keep both snapshots pinned until the copy finishes, so retired files cannot disappear mid-copy.
+    CHK_Z(TestSuite::copyfile(filename, clone));
+    CHK_Z(jungle::DB::close(latest));
+    CHK_Z(jungle::DB::close(pinned));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, clone, config));
+    CHK_Z(verify(db, "a", "after"));
+    CHK_Z(verify(db, "b", "stable"));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int sync_skip_and_reload_test() {
     std::string filename;
     TEST_SUITE_PREPARE_PATH(filename);
@@ -1089,6 +1181,8 @@ int main(int argc, char** argv) {
               older_flush_preserves_newer_sync_test);
     ts.doTest("older sync preserves newer flush test",
               older_sync_preserves_newer_flush_test);
+    ts.doTest("deferred rotation flush test", deferred_rotation_flush_test,
+              TestRange<bool>({false, true}));
     ts.doTest("sync skip and reload test", sync_skip_and_reload_test);
 
     return 0;

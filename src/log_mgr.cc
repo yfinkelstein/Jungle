@@ -1434,6 +1434,16 @@ Status LogMgr::flush(const FlushOptions& options,
 
     DBMgr* dbm = DBMgr::getWithoutInit();
     const DBConfig* db_config = getDbConfig();
+    // A deferred manifest ends at lastSyncedLog. Do not let a concurrent
+    // table flush retire that file while sync serializes the inventory.
+    // Follow rollback and close order (sync then flush). Neither writer
+    // admission nor snapshot acquisition takes these maintenance guards.
+    OpSemaWrapper sync_guard(&syncSema, db_config->serializeMultiThreadedLogFlush);
+    if (db_config->deferRotationManifestForExternalRedo &&
+        !db_config->logSectionOnly && !db_config->skipManifestSync &&
+        !sync_guard.acquire()) {
+        return Status::OPERATION_IN_PROGRESS;
+    }
     OpSemaWrapper ow(&flushSema, db_config->serializeMultiThreadedLogFlush);
     if (!ow.acquire()) {
         _log_debug(myLog, "Flush skipped. Other thread is working on it.");
