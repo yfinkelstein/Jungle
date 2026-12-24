@@ -94,13 +94,17 @@ public:
     };
 
     /**
-     * Read all entries of the given file, without keeping them in memory.
+     * Scan the file for repair, or return owned records through a read-only
+     * handle when records is supplied. The caller must check loadStatus.
      * This instance should not be used for anything else.
      */
     Status scan(const std::string& _filename,
                 FileOps* _f_ops,
                 uint64_t log_file_num,
-                ScanResult& result_out);
+                ScanResult& result_out, DB::ColdLog* records = nullptr);
+
+    /** Borrow the pinned immutable file and deliver only a dense, fully verified range. */
+    DB::ColdLog readColdLog(FileOps* buffered, uint64_t first, uint64_t last);
 
     /**
      * Truncate the given file to `new_size` (if not `NOT_INITIALIZED`),

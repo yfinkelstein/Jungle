@@ -709,6 +709,13 @@ Status DB::getSN(const uint64_t seq_num, KV& kv_out) {
     return s;
 }
 
+/** Only the original log handle can authorize a cold scan of its current manifest. */
+DB::ColdLog DB::readColdLog(uint64_t first, uint64_t last) {
+    if (sn || !p->dbConfig.logSectionOnly || !p->checkHandleValidity().ok() ||
+        !first || first > last || !valid_number(last)) return {};
+    return p->logMgr->readColdLog(first, last);
+}
+
 /** Resolve one physical sequence, using the captured log and tables on a snapshot handle. */
 Status DB::getRecord(const uint64_t seq_num, Record& rec_out) {
     Status s;

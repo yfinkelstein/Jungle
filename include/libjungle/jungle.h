@@ -27,6 +27,8 @@ limitations under the License.
 
 #include <functional>
 #include <list>
+#include <memory>
+#include <vector>
 #include <string>
 
 namespace jungle {
@@ -280,6 +282,22 @@ public:
      * @return OK on success.
      */
     Status getRecord(const uint64_t seq_num, Record& rec_out);
+
+    /** Free both the detached record and its separately allocated fields. */
+    struct ReleaseRecord {
+        /** Called once by the unique owner on exhaustion, cancellation or fallback. */
+        void operator()(Record* record) const noexcept {
+            record->free();
+            delete record;
+        }
+    };
+    /** Physical records owned by a single recovery scan, independent of the DB handle. */
+    using ColdLog = std::vector<std::unique_ptr<Record, ReleaseRecord>>;
+
+    /** On a quiescent log-only handle, decode one whole cold file beginning at
+     * first and ending no later than last. No concurrent writers or rollbacks.
+     * An empty result requires ordinary reads, never skipping a sequence. */
+    ColdLog readColdLog(uint64_t first, uint64_t last);
 
     /**
      * Get the record corresponding to the given key.

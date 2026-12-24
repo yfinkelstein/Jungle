@@ -875,6 +875,27 @@ Status LogMgr::setMultiInternal(const std::list<Record>& batch,
     return Status();
 }
 
+/** Match both ends to the same manifest owner before exposing a complete file.
+ * Reject holes, overlays and tails so normal sequence lookup remains authoritative. */
+DB::ColdLog LogMgr::readColdLog(uint64_t first, uint64_t last) {
+    uint64_t tail;
+    if (!mani->getMaxLogFileNum(tail)) return {};
+    LogFileInfo* info = nullptr;
+    if (!mani->getLogFileInfoBySeq(first, info, true)) return {};
+    LogFileInfoGuard start(info);
+    auto* file = start.file();
+    if (info->logFileNum >= tail || info->isRemoved() || !file->isImmutable() ||
+        !file->isMemTablePurged() || file->getMinSeqNum() != first) return {};
+    const auto flushed = file->getFlushedSeqNum();
+    if (!file->isSynced() || (flushed != NOT_INITIALIZED && first <= flushed)) return {};
+    const auto end = file->getMaxSeqNum();
+    if (end < first || end > last || end != file->getSyncedSeqNum() ||
+        getVisibleSeqBarrier() || !mani->getLogFileInfoBySeq(end, info, true)) return {};
+    LogFileInfoGuard finish(info);
+    if (file != finish.file()) return {};
+    return file->readColdLog(opt.fOps, first, end);
+}
+
 Status LogMgr::getSN(const uint64_t seq_num, Record& rec_out) {
     Status s;
     LogFileInfo* linfo;

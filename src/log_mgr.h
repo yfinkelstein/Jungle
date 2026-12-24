@@ -189,6 +189,9 @@ public:
     // Returns pointer only.
     Status getSN(const uint64_t seq_num, Record& rec_out);
 
+    /** Pin one immutable manifest range during a quiescent recovery scan. */
+    DB::ColdLog readColdLog(uint64_t first, uint64_t last);
+
     // Returns pointer only.
     Status get(const uint64_t chk,
                std::list<LogFileInfo*>* l_list,

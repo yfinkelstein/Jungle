@@ -81,7 +81,7 @@ public:
                                   uint64_t chk_seqnum);
     Status loadRecord(RwSerializer& rws,
                       uint64_t flags,
-                      uint64_t& seqnum_out);
+                      uint64_t& seqnum_out, DB::ColdLog* records);
     Status loadFlushMarker(RwSerializer& rws,
                            uint64_t& synced_seq_num_out);
     Status loadCheckpoint(RwSerializer& rws);
@@ -90,7 +90,7 @@ public:
                 uint64_t min_seq,
                 uint64_t flushed_seq,
                 uint64_t synced_seq,
-                uint64_t* valid_size_out = nullptr);
+                uint64_t* valid_size_out = nullptr, DB::ColdLog* records = nullptr);
 
     static Status findOffsetOfSeq(SimpleLogger* logger,
                                   RwSerializer& rws,

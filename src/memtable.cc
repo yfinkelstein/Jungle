@@ -800,7 +800,7 @@ size_t MemTable::getLengthMetaSize(uint64_t flags) {
 
 Status MemTable::loadRecord(RwSerializer& rws,
                             uint64_t flags,
-                            uint64_t& seqnum_out)
+                            uint64_t& seqnum_out, DB::ColdLog* records)
 {
     Status s;
     Record* rec = new Record();
@@ -916,6 +916,11 @@ Status MemTable::loadRecord(RwSerializer& rws,
         throw Status(Status::CHECKSUM_ERROR);
     }
 
+    // A detached cold scan needs the normal CRC and codec checks, but no lookup indexes.
+    if (records) {
+        records->push_back(std::unique_ptr<Record, DB::ReleaseRecord>(rec));
+        return Status();
+    }
     Record* prev_rec = nullptr;
     addToBySeqIndex(rec, prev_rec);
     if (prev_rec) {
@@ -978,7 +983,7 @@ Status MemTable::load(RwSerializer& rws,
                       uint64_t min_seq,
                       uint64_t flushed_seq,
                       uint64_t synced_seq,
-                      uint64_t* valid_size_out)
+                      uint64_t* valid_size_out, DB::ColdLog* records)
 {
     Timer tt;
     getReady();
@@ -1010,7 +1015,7 @@ Status MemTable::load(RwSerializer& rws,
         FlagType type = identify_type(flags);
         if (type == FlagType::RECORD) {
             uint64_t seq = 0;
-            EB( loadRecord(rws, flags, seq),  "failed to load record" )
+            EB( loadRecord(rws, flags, seq, records),  "failed to load record" )
             last_seq = seq;
             if (valid_number(seq) && (seq < min_seq_seen || min_seq_seen == 0)) {
                 min_seq_seen = seq;

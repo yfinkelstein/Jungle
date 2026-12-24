@@ -33,6 +33,81 @@ namespace log_reclaim_test {
 TestSuite::Msg mm;
 static const size_t WAIT_MS = 10 * 1000;
 
+/** Only dense, whole, immutable files may bypass point lookup. Keep the first batch
+ * across close to verify ownership. A stale physical overwrite must never win. */
+int cold_log_recovery_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = config.allowOverwriteSeqNum = true;
+    config.maxEntriesInLogFile = 4;
+    config.logFileTtl_sec = 3600;
+    config.maxKeepingMemtables = 4;
+    config.truncateInconsecutiveLogs = false;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::init(jungle::GlobalConfig()));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    for (uint64_t seq = 1; seq <= 26; ++seq) {
+        if (seq == 7) continue;
+        const auto key = std::to_string(seq);
+        CHK_Z(db->setSN(seq, jungle::KV(key, key)));
+        CHK_Z(db->sync(true));
+    }
+    CHK_Z(db->setSN(11, jungle::KV("11", "replacement")));
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+
+    CHK_Z(jungle::init(jungle::GlobalConfig()));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_TRUE(db->readColdLog(1, 3).empty());
+    CHK_TRUE(db->readColdLog(2, 26).empty());
+    auto batch = db->readColdLog(1, 4);
+    CHK_EQ(4, batch.size());
+    CHK_TRUE(db->readColdLog(5, 26).empty());
+    CHK_TRUE(db->readColdLog(10, 26).empty());
+    CHK_TRUE(db->readColdLog(26, 26).empty());
+    jungle::Record record;
+    jungle::Record::Holder hold(record);
+    CHK_NOT(db->getRecord(7, record));
+    CHK_Z(db->getRecord(11, record));
+    CHK_EQ(std::string("replacement"), record.kv.value.toString());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    for (size_t i = 0; i < batch.size(); ++i) {
+        CHK_EQ(i + 1, batch[i]->seqNum);
+        CHK_EQ(std::to_string(i + 1), batch[i]->kv.value.toString());
+    }
+
+    // Change a value byte in the first record without updating the data CRC.
+    const auto file = path + "/log0000_00000000";
+    std::fstream bytes(file, std::ios::in | std::ios::out | std::ios::binary);
+    CHK_TRUE(bytes.good());
+    bytes.seekp(12 + 8 + 4 + 20 + 4 + 1);
+    bytes.put('x');
+    bytes.close();
+    CHK_Z(jungle::init(jungle::GlobalConfig()));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_TRUE(db->readColdLog(1, 4).empty());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    // Restore the byte, then hide only the first half of an otherwise dense file.
+    bytes.open(file, std::ios::in | std::ios::out | std::ios::binary);
+    bytes.seekp(12 + 8 + 4 + 20 + 4 + 1);
+    bytes.put('1');
+    bytes.close();
+    CHK_Z(jungle::init(jungle::GlobalConfig()));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_EQ(4, db->readColdLog(1, 4).size());
+    CHK_Z(db->flushLogs(jungle::FlushOptions(), 2));
+    CHK_TRUE(db->readColdLog(1, 4).empty());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 /** Reopen an offline-prepared empty WAL. New explicit sequences must rotate
  * even when historical overwrites are allowed. Evict before checking the
  * exact records, then recover them again from the retained file set. */
@@ -3323,6 +3398,7 @@ int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
     //ts.options.printTestMessage = true;
+    ts.doTest("cold log recovery", cold_log_recovery_test);
     ts.doTest("prepared empty WAL rollover", prepared_empty_wal_rollover_test);
     ts.doTest("exhausted WAL rollover", exhausted_wal_rollover_test);
     ts.doTest("basic log reclaim test",

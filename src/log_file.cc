@@ -287,10 +287,24 @@ Status LogFile::loadMemTable() {
     return Status();
 }
 
+/** Use a detached handle. Overwrites and gaps require normal sequence indexing. */
+DB::ColdLog LogFile::readColdLog(FileOps* buffered, uint64_t first, uint64_t last) {
+    LogFile reader(logMgr);
+    reader.setLogger(myLog);
+    ScanResult result;
+    DB::ColdLog records;
+    if (!reader.scan(filename, buffered, logFileNum, result, &records) ||
+        !result.loadStatus || records.size() != last - first + 1) return {};
+    for (const auto& record : records) {
+        if (record->seqNum != first++) return {};
+    }
+    return records;
+}
+
 Status LogFile::scan(const std::string& _filename,
                      FileOps* _f_ops,
                      uint64_t log_file_num,
-                     ScanResult& result_out)
+                     ScanResult& result_out, DB::ColdLog* records)
 {
     if (mTable) return Status::ALREADY_INITIALIZED;
 
@@ -304,7 +318,11 @@ Status LogFile::scan(const std::string& _filename,
     result_out.exist = true;
 
     Status s;
-    EP( openFHandle() );
+    if (records) {
+        EP( fOps->open(&fHandle, filename.c_str(), FileOps::READ_ONLY) );
+    } else {
+        EP( openFHandle() );
+    }
     result_out.fileSize = fOps->eof(fHandle);
     if (result_out.fileSize < 8 + 4) {
         // Empty, or not even the footer and version: no record.
@@ -327,18 +345,18 @@ Status LogFile::scan(const std::string& _filename,
     uint32_t ver_file = ss.getU32(s);
     (void)ver_file;
 
-    MemTable* scan_table = new MemTable(this);
+    auto scan_table = std::make_unique<MemTable>(this);
     scan_table->setLogger(myLog);
     result_out.loadStatus = scan_table->load( ss,
                                               NOT_INITIALIZED,
                                               NOT_INITIALIZED,
                                               NOT_INITIALIZED,
-                                              &result_out.validSize );
+                                              &result_out.validSize, records );
     if (valid_number(scan_table->syncedSeqNum)) {
         result_out.minSeq = scan_table->minSeqNum;
         result_out.lastSeq = scan_table->syncedSeqNum;
     }
-    delete scan_table;
+
     closeFHandle();
     return Status();
 }
