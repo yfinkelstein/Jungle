@@ -65,7 +65,11 @@ void RwSerializer::chkResize(size_t new_data_size) {
         // Double the size.
         new_buf_size *= 2;
     }
-    rBuf->resize(new_buf_size);
+    // A caller can replace the backing storage between writes. Refresh the
+    // view even when the current buffer already has room for this field.
+    if (!rBuf->data || new_buf_size != rBuf->size) {
+        rBuf->resize(new_buf_size);
+    }
     dstPtr = rBuf->data;
     len = rBuf->size;
 }
