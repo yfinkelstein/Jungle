@@ -1,1 +1,1 @@
-{ global: resident_live_pair_v2; local: *; };
+{ global: resident_live_pair_v3; local: *; };

@@ -457,10 +457,26 @@ slot 3 certificate, ignores the abandoned candidate, and replays through
 slot 5. The successful cut needs only slot 5. Both paths run with fresh
 sequence skiplists and append arrays and exclude speculative slot 6.
 
+The continuation control takes the same rejection before selection or
+retirement. The single installer checks both prior heads and the current
+selector, removes the new document run from its live manifest, and restores
+the two predecessor statuses under their respective L0 writer locks.
+It leaves the allocated file number consumed. The oldest snapshot and
+the readers admitted during and after rejection keep their original pins.
+The fixture stops on an unexpected physical inventory.
+
+The same Native owner then commits slot 6, changing document c from teal
+to amber. The two resident log ceilings advance only after the decision.
+The next published pair contains document sequence 5, index sequence 8,
+a tombstone for teal/c and an insertion for amber/c. The selected cut
+remains at slot 3. Both sequence index implementations recover slots 4
+through 6 from the retained projection. The Native reference engine
+replays slots 5 and 6 above its own slot 4 checkpoint. All exclude slot 7.
+
 This fixed workload requires two partitions, one new table per store,
 a bounded first segment and no compaction. The Native reference checkpoint
 remains independently durable. The shared reader token covers this private
 fixture only. Arbitrary cuts, retirement with long-lived concurrent readers,
-continued writes after an installation error, quorum failover and power
+failures after selector replacement, quorum failover and power
 loss still need separate qualification. The fixture grants no authority
 to prune the Raft WAL or replace the production storage owner.

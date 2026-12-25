@@ -476,7 +476,7 @@ public:
                 marker.peek() == EOF, "wrong resident mode");
         const auto through = position("witness");
         require((h == 2 || h == 3) && ((live_array && h == 2 && through == 3) ||
-                through == (paired ? 4u : 5u)) &&
+                (paired ? through == 4 || through == 5 : through == 5)) &&
                 (!live_array || paired) && (!index || paired),
                 "wrong fixture receipt");
         Image docs, lsi, tail_docs, tail_lsi;
@@ -486,7 +486,7 @@ public:
         const auto floor = expected.floor;
         const auto limit = index ? tail_lsi.floor : tail_docs.floor;
         // One index change can require a delete and an insertion.
-        require(limit > floor && limit - floor <= (index ? 4u : 3u), "resident effect budget");
+        require(limit > floor && limit - floor <= (index ? (through == 5 ? 6u : 4u) : 3u), "resident effect budget");
         for (unsigned n = 0; n < h; ++n) {
             const auto name = TableFile::getTableFileName(path, 0, n);
             require(fs::is_regular_file(name) && fs::is_regular_file(name + ".bf"),
@@ -649,6 +649,36 @@ public:
         logs->residentLimit = next;
     }
 
+    /** Undo only the fixture's unselected L0 insertion. With a single installer
+     * and no compaction, the two predecessor files are still live and every
+     * accepted effect remains in the pathless logs. An unexpected directory
+     * stops the owner instead of exposing a speculative generation. */
+    static void restoreParent(DB* db, uint32_t partition, bool installed) {
+        auto* mgr = db->p->tableMgr;
+        std::lock_guard<std::mutex> writer(mgr->L0Lock);
+        uint64_t floor = 0;
+        require(position("CURRENT") == 2 && !mgr->isCompactionAllowed() &&
+                db->p->logMgr->isResident() && db->getLastFlushedSeqNum(floor).ok() && floor == 2,
+                "cannot restore selected or retired table");
+        std::list<TableInfo*> tables;
+        check(mgr->mani->getL0Tables(partition, tables), "pin unselected directory");
+        TableInfo* prior = nullptr;
+        TableInfo* added = nullptr;
+        for (auto* table : tables) {
+            if (table->number == partition && table->isSrc()) prior = table;
+            if (table->number == 2 && table->isNormal()) added = table;
+        }
+        const bool expected = tables.size() == (installed ? 2u : 1u) && prior && bool(added) == installed;
+        Status result;
+        if (expected) {
+            if (added) result = mgr->mani->removeTableFile(0, added);
+            if (result.ok()) prior->setNormal();
+        }
+        // The last reference may destroy the abandoned file. No predecessor is removed.
+        for (auto* table : tables) table->done();
+        require(expected && result.ok(), "unexpected resident rollback inventory");
+    }
+
     /** The paired writer calls this after old snapshots release. The first log file
      * contains the entire cut, and only the document file may include one later effect.
      * Retirement changes volatile coverage only, never the retained redo inventory. */
@@ -782,7 +812,7 @@ static void stage_overlap(DB* docs, DB* lsi, bool crash = false,
         worker.get();
         if (publish) publish();
         check_pair(doc.view, index.view, 3);
-        check_pair(docs, lsi, 4);
+        check_pair(docs, lsi, advance ? position("witness") : 4);
         require(!other_bytes && protected_opens >= 4, "payload write or missing source guards");
         fprintf(stderr, "parked H3 docs=3 index=4, applied H4 docs=4 index=6, payload bytes=%zu\n",
                 other_bytes.load());

@@ -28,7 +28,7 @@ static string pair_receipt(const fs::path& root, unsigned h) {
 }
 
 /** Bind one common cut to a fixed simulated witness. There are no no-op
- * slots here, so a missing retained record anywhere through 4 is fatal. */
+ * slots here. The post-rejection control adds one full rewrite at position 5. */
 static void prove_pair(unsigned h) {
     require(h == 2 || h == 3, "unknown cut");
     const fs::path root = h == 2 ? "base" : "next";
@@ -36,10 +36,12 @@ static void prove_pair(unsigned h) {
     const string bytes((std::istreambuf_iterator<char>(in)), {});
     require(bytes == pair_receipt(root, h), "partial or mixed pair");
     std::ifstream witness("witness");
-    require(witness.get() == '4' && witness.peek() == EOF, "wrong committed prefix");
+    const auto through = witness.get();
+    require((through == '4' || through == '5') && witness.peek() == EOF, "wrong committed prefix");
     Image d, i;
-    replay(0, 4, nullptr, nullptr, d, i);
-    require(d.floor == 4 && i.floor == 6, "incomplete whole-set replay");
+    replay(0, through - '0', nullptr, nullptr, d, i);
+    require(d.floor == (through == '5' ? 5u : 4u) && i.floor == (through == '5' ? 8u : 6u),
+            "incomplete whole-set replay");
 }
 
 /** Inspect both DBs before exposing either. On restart, replay exactly
@@ -228,11 +230,11 @@ struct PairView {
     PairView(DB* primary, DB* secondary) : docs(primary), index(secondary) {}
 
     /** Check directory membership and all values, tombstones and local bounds. */
-    void verify(size_t count) const {
+    void verify(size_t count, unsigned through = 4) const {
         using jungle::checker::Checker;
-        require(docs.bound == 4 && index.bound == 6 && Checker::images(docs.view) == count &&
+        require(docs.bound == through && index.bound == (through == 5 ? 8u : 6u) && Checker::images(docs.view) == count &&
                 Checker::images(index.view) == count, "mixed admitted pair");
-        check_pair(docs.view, index.view, 4);
+        check_pair(docs.view, index.view, through);
     }
 };
 
@@ -241,12 +243,12 @@ struct PairView {
  * anchor and pinned views before the sole selector replacement. Both callbacks
  * run on this thread. No Jungle pointer or exception crosses the module boundary. */
 extern "C" __attribute__((visibility("default")))
-bool resident_live_pair_v2(void* owner, bool reject_index, bool (*advance)(void*),
+bool resident_live_pair_v3(void* owner, bool reject_index, bool resume, bool (*advance)(void*),
                         bool (*admit)(void*, uint64_t, uint64_t)) noexcept {
     using jungle::checker::Checker;
     bool initialized = false;
     try {
-        require(owner && advance && admit && position("CURRENT") == 2 &&
+        require(owner && advance && admit && (!resume || reject_index) && position("CURRENT") == 2 &&
                 position("witness") == 3 && fs::create_directory("next"), "bad live pair parent");
         require(fs::file_size("base/cut") > 0, "missing previous Native cut");
         persist("base");
@@ -305,7 +307,7 @@ bool resident_live_pair_v2(void* owner, bool reject_index, bool (*advance)(void*
                  * directory lock or installer ownership survives into the lookup. */
                 auto read = [&visible] {
                     auto pin = std::atomic_load_explicit(&visible, std::memory_order_acquire);
-                    check_pair(pin->docs.view, pin->index.view, 4);
+                    check_pair(pin->docs.view, pin->index.view, pin->docs.bound);
                     return pin;
                 };
                 // Require a concurrent thread to finish admission and read both keys
@@ -333,6 +335,34 @@ bool resident_live_pair_v2(void* owner, bool reject_index, bool (*advance)(void*
                 require((after == during) == reject_index, "wrong admitted generation");
                 after->verify(reject_index ? 2 : 3);
                 during->verify(2);
+                if (resume) {
+                    Checker::restoreParent(d, jungle::get_murmur_hash(jungle::SizedBuf("p"), 2), true);
+                    Checker::restoreParent(i, jungle::get_murmur_hash(jungle::SizedBuf("red/p"), 2), false);
+                    PairView(d, i).verify(2);
+                    require(advance(owner) && position("witness") == 5, "next Native decision failed");
+                    Checker::extend(d, 4, 5);
+                    Checker::extend(i, 6, 8);
+                    Image next_docs, next_lsi;
+                    replay(4, 5, d, i, next_docs, next_lsi);
+                    require(next_docs.floor == 5 && next_lsi.floor == 8 && position("CURRENT") == 2,
+                            "wrong resumed foreground bounds");
+                    auto resumed = std::make_shared<const PairView>(d, i);
+                    resumed->verify(2, 5);
+                    std::atomic_store_explicit(&visible, std::move(resumed), std::memory_order_release);
+                    const auto fresh = std::async(std::launch::async, read).get();
+                    require(fresh != during, "resumed view was not published");
+                    fresh->verify(2, 5);
+                    during->verify(2);
+                    after->verify(2);
+                    check_pair(prior_docs.view, prior_lsi.view, 2);
+                    for (auto* prior : {prior_lsi.view, during->index.view, after->index.view}) {
+                        jungle::Record absent;
+                        jungle::Record::Holder holder(absent);
+                        require(prior->getRecordByKey("amber/c", absent, true) == Status::KEY_NOT_FOUND,
+                                "post-rejection insertion leaked into an old pin");
+                    }
+                    fprintf(stderr, "resumed docs=5 lsi=8 prior=2/2 CURRENT=2\n");
+                }
                 fprintf(stderr, "physical=3/2 during=2/2 admitted=%s CURRENT=%u\n",
                         reject_index ? "2/2" : "3/3", position("CURRENT"));
             };
@@ -349,7 +379,7 @@ bool resident_live_pair_v2(void* owner, bool reject_index, bool (*advance)(void*
                 require(floor == 2, "partial retirement");
             }
         }
-        check_pair(d, i, 4);
+        check_pair(d, i, resume ? 5 : 4);
         require(d->set(jungle::KV("z", "speculative")) == Status::INVALID_SEQNUM &&
                 !headers && !markers && !other_bytes, "unwitnessed tail or serving WAL");
         check(DB::close(docs.release()), "close adopted documents");
