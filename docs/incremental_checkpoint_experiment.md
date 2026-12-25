@@ -412,3 +412,40 @@ file replacements. No serving log path appeared in any trace.
 The synthetic redo and witness totals include the original harness
 fixture before the paired workload replaces it. These numbers do not
 measure Raft I/O, device amplification or throughput.
+
+## In-process paired adoption under the Native checkpoint owner
+
+The Linux `native_live_pair` test module runs in a dedicated Catch process.
+Build it explicitly alongside `bounded_inventory_test` with the static PIC
+Jungle build and the immutable ForestDB candidate. Set
+`NATIVE_RESIDENT_PAIR_MODULE` and `NATIVE_RESIDENT_PAIR_HELPER` to their
+absolute paths and select `[native_live_pair]` in the matching private
+MonstorDB test build. Run on a local filesystem with one fixture per
+process. The module uses its own Jungle registry, wrapped opens and private
+relative table paths. The Native reference engine and Raft WAL keep their
+existing libraries, directories and durability policy.
+
+The foreground owner admits only witnessed physical effects. A single
+worker borrows the pinned append arrays and calls the existing partition
+writer for each touched L0, including the original table and Bloom barriers.
+It parks after documents and before LSI materialization. Native captures
+Raft slot 4 and commits slot 5 inside the checkpoint's pre-sync callback.
+A denied LSI floor leaves the previous selector intact. The matching cut
+binds document sequence 3 and LSI sequence 4 to slot 4 while live readers
+already see document sequence 4 and LSI sequence 6.
+
+One installer admits the prepared directories after validation. The two
+in-memory directory insertions are sequential. The fixture excludes new
+snapshot admission during that handoff. Existing snapshots retain their
+old directories and log pins. Volatile coverage advances only after those
+snapshots close and both installed physical prefixes compare equal.
+An error ends this isolated fixture. Recovery chooses the durable pair,
+validates its Native binding and replays the witnessed suffix in fresh
+registries with both sequence indexes. A speculative slot stays invisible.
+
+This fixed workload requires two partitions, one new table per store,
+a bounded first segment and no compaction. The Native reference checkpoint
+remains independently durable. This test grants no authority to prune the
+Raft WAL or replace the production storage owner. Concurrent admission,
+arbitrary cuts, failed installation recovery in the running process,
+quorum failover and power loss still need separate qualification.

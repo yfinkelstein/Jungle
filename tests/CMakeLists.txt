@@ -73,6 +73,13 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         set_tests_properties(live_adoption_test PROPERTIES TIMEOUT 180)
         set_tests_properties(overlap_apply_test PROPERTIES TIMEOUT 180)
         target_link_options(bounded_inventory_test PRIVATE -Wl,--wrap=open,--wrap=fdb_open)
+        # Opt-in only. A separate registry isolates the pathless resident tables from
+        # the existing Native reference engine and its independent Raft WAL.
+        add_library(native_live_pair MODULE EXCLUDE_FROM_ALL ${TEST_DIR}/jungle/witnessed_flush_test.cc)
+        target_compile_definitions(native_live_pair PRIVATE BOUNDED_INVENTORY NATIVE_LIVE_PAIR)
+        target_link_libraries(native_live_pair PRIVATE ${JUNGLE_TEST_DEPS} ${CMAKE_DL_LIBS})
+        target_link_options(native_live_pair PRIVATE -Wl,--wrap=open,--wrap=fdb_open,-Bsymbolic
+            "-Wl,--version-script=${JUNGLE_TEST_DIR}/resident_pair.map")
     endif()
 endif()
 

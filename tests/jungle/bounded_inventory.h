@@ -6,6 +6,7 @@
 #include "mutable_table_mgr.h"
 #include <cstdarg>
 #include <future>
+#include <functional>
 #include <sys/stat.h>
 
 /** Select the isolated no-WAL experiment in its own test process. */
@@ -334,7 +335,7 @@ static void switch_inventory() {
 
 /** Each phase runs in a process with a new ForestDB handle cache. */
 enum class Phase { FailDocs, FailIndex, Build, Recover, Select, Overlap, CheckOverlap, Seed, Adopt, Reopen,
-                   PairSeed, PairSplit, PairPrepared, PairSelect, PairRecover, PairReject };
+                   PairSeed, PairSplit, PairPrepared, PairSelect, PairRecover, PairArrayRecover, PairReject };
 
 /** Run one private two-store transition or recovery attempt. */
 static void pair_phase(Phase phase);
@@ -467,13 +468,15 @@ public:
     /** Create a real registered DB only after validating all physical versions.
      * Single coordinator, fresh paths, fixed two-partition test inventory.
      * Failed initialization releases every partial owner before propagating. */
-    static DB* resident(const string& path, unsigned h, bool paired = false, bool index = false) {
+    static DB* resident(const string& path, unsigned h, bool paired = false, bool index = false,
+                        bool live_array = false) {
         std::ifstream marker(path + "/.jungle-resident");
         string mode;
         require(std::getline(marker, mode) && !marker.eof() && mode == "external-redo-v1" &&
                 marker.peek() == EOF, "wrong resident mode");
         const auto through = position("witness");
-        require((h == 2 || h == 3) && through == (paired ? 4u : 5u) && (!index || paired),
+        require((h == 2 || h == 3) && through == (live_array && h == 2 ? 3u : paired ? 4u : 5u) &&
+                (!live_array || paired) && (!index || paired),
                 "wrong fixture receipt");
         Image docs, lsi, tail_docs, tail_lsi;
         replay(0, h, nullptr, nullptr, docs, lsi);
@@ -535,7 +538,8 @@ public:
             }
             cfg.readOnly = false;
             p->logMgr = new LogMgr(db);
-            check(p->logMgr->initResident(*p->tableMgr, floor, limit), "bind owner");
+            check(p->logMgr->initResident(*p->tableMgr, floor, limit, live_array), "bind owner");
+            require(p->logMgr->usesAppendArray() == live_array, "wrong resident sequence index");
             check(DBMgr::get()->assignNew(db), "register resident DB");
             return db;
         } catch (...) {
@@ -596,11 +600,11 @@ public:
 
     /** Open a sealed output against the live manager, retaining sole ownership
      * until insertion. This test never reopens the disposable live path. */
-    static std::unique_ptr<TableFile> prepare(DB* db) {
+    static std::unique_ptr<TableFile> prepare(DB* db, const string& store = "docs") {
         auto* mgr = db->p->tableMgr;
         auto file = std::make_unique<TableFile>(mgr);
         file->setLogger(mgr->myLog);
-        check(file->load(0, 2, "next/docs/table0000_00000002", mgr->opt.fOps, {}),
+        check(file->load(0, 2, "next/" + store + "/table0000_00000002", mgr->opt.fOps, {}),
               "load prepared immutable L0");
         return file;
     }
@@ -608,24 +612,67 @@ public:
     /** Publish one run without replacing the raw manifest pointer. L0Lock
      * serializes writers. Existing readers still find COMPACT_SRC and the
      * log covers the new effect until after addTableFile releases directoryLock. */
-    static void adopt(DB* db, std::unique_ptr<TableFile> file, const Image& gap) {
+    static void adopt(DB* db, std::unique_ptr<TableFile> file, const Image& gap,
+                      uint32_t partition = 0) {
         auto* mgr = db->p->tableMgr;
         std::lock_guard<std::mutex> writer(mgr->L0Lock);
         require(!mgr->isCompactionAllowed() && file->getNumber() == 2, "unsafe adoption");
         std::list<TableInfo*> old;
-        check(mgr->mani->getL0Tables(0, old), "get previous normal");
-        const bool ready = old.size() == 1 && old.front()->isNormal() && !old.front()->number;
+        check(mgr->mani->getL0Tables(partition, old), "get previous normal");
+        const bool ready = old.size() == 1 && old.front()->isNormal() && old.front()->number == partition;
         if (ready) old.front()->setCompactSrc();
         for (auto* t : old) t->done();
         require(ready, "stale live inventory");
-        Record absent;
-        Record::Holder hold(absent);
-        require(db->p->logMgr->get(NOT_INITIALIZED, nullptr, SizedBuf("p"), absent)
-                    == Status::KEY_NOT_FOUND, "old key masked by log");
+        if (!db->p->logMgr->usesAppendArray()) {
+            Record absent;
+            Record::Holder hold(absent);
+            require(db->p->logMgr->get(NOT_INITIALIZED, nullptr, SizedBuf("p"), absent)
+                        == Status::KEY_NOT_FOUND, "old key masked by log");
+        }
         verify_points({db}, gap);
         mgr->mani->adjustMaxTableNumber(2);
-        check(mgr->mani->addTableFile(0, 0, {}, file.get()), "adopt prepared table");
+        check(mgr->mani->addTableFile(0, partition, {}, file.get()), "adopt prepared table");
         file.release();
+    }
+
+    /** Only the serialized fixture writer may extend a pathless ceiling after Native
+     * witnesses the entire next write set. No speculative or partial sets qualify. */
+    static void extend(DB* db, uint64_t prior, uint64_t next) {
+        auto* logs = db->p->logMgr;
+        std::lock_guard<std::recursive_mutex> lock(logs->writeMutex);
+        require(logs->isResident() && logs->usesAppendArray() && logs->residentLimit == prior &&
+                next > prior && next - prior <= 2, "invalid witnessed advance");
+        logs->residentLimit = next;
+    }
+
+    /** The paired writer calls this after old snapshots release. The first log file
+     * contains the entire cut, and only the document file may include one later effect.
+     * Retirement changes volatile coverage only, never the retained redo inventory. */
+    static void retirePairHead(DB* db, uint64_t bound) {
+        auto* logs = db->p->logMgr;
+        std::lock_guard<std::recursive_mutex> lock(logs->writeMutex);
+        LogFileInfoGuard head(logs->mani->getLogFileInfoP(0));
+        require(position("CURRENT") == 3 && logs->isResident() && logs->usesAppendArray() &&
+                !head.empty() && head.file()->getFlushedSeqNum() == 2 &&
+                head.file()->getMaxSeqNum() == 4 && (bound == 3 || bound == 4), "wrong paired head");
+        std::list<Record*> batch;
+        check(head.file()->getLogsToFlush(bound, batch, true), "read installed prefix");
+        uint64_t seq = 2;
+        for (auto* effect : batch) {
+            Record covered;
+            Record::Holder hold(covered);
+            covered.kv.key.alloc(effect->kv.key);
+            check(db->p->tableMgr->get(nullptr, covered, false), "read installed table");
+            require(effect->seqNum == ++seq && covered.seqNum == seq && covered.type == effect->type &&
+                    covered.meta == effect->meta && covered.kv.value == effect->kv.value,
+                    "installed effect differs from pinned prefix");
+        }
+        require(seq == bound, "partial paired head");
+        check(head.file()->setSyncedSeqNum(bound), "advance paired sync");
+        check(head.file()->setFlushedSeqNum(bound), "advance paired coverage");
+        uint64_t floor = 0;
+        check(db->getLastFlushedSeqNum(floor), "read paired floor");
+        require(floor == bound, "wrong paired coverage");
     }
 
     /** Borrow (parent, bound] from the pinned files without copying payloads.
@@ -682,7 +729,9 @@ static void check_pair(DB* docs, DB* lsi, unsigned h) {
 
 /** Hold both snapshot pins through optional publication. The worker can
  * simulate abrupt process loss after the first store is durable. */
-static void stage_overlap(DB* docs, DB* lsi, bool crash = false, void (*publish)() = nullptr) {
+static void stage_overlap(DB* docs, DB* lsi, bool crash = false,
+                          const std::function<void()>& publish = {},
+                          const std::function<void()>& advance = {}) {
     {
         Cut doc(docs), index(lsi);
         require(doc.bound == 3 && index.bound == 4, "wrong sealed bounds");
@@ -709,6 +758,7 @@ static void stage_overlap(DB* docs, DB* lsi, bool crash = false, void (*publish)
         require(started.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
                 "document stage did not park");
         started.get();
+        if (advance) advance();
         Image later_docs, later_index;
         replay(3, 4, docs, lsi, later_docs, later_index);
         uint64_t doc_tail = 0, index_tail = 0;
@@ -719,8 +769,9 @@ static void stage_overlap(DB* docs, DB* lsi, bool crash = false, void (*publish)
         check_pair(docs, lsi, 4);
         jungle::Record beyond;
         jungle::Record::Holder holder(beyond);
-        require(doc.view->getRecord(4, beyond) == Status::KEY_NOT_FOUND &&
-                index.view->getRecord(5, beyond) == Status::KEY_NOT_FOUND,
+        const auto unavailable = advance ? Status::SEQINDEX_UNAVAILABLE : Status::KEY_NOT_FOUND;
+        require(doc.view->getRecord(4, beyond) == unavailable &&
+                index.view->getRecord(5, beyond) == unavailable,
                 "snapshot crossed seal");
         require(position("CURRENT") == 2 && !fs::exists("next/lsi"), "early publication");
         resume.set_value();

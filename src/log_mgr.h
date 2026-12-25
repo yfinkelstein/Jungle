@@ -151,8 +151,10 @@ public:
      * The single owner keeps the table manager and config alive and stable,
      * excludes concurrent maintenance and retains external redo through the
      * supplied local sequence ceiling. This never opens a DB or reads a WAL.
+     * Opt into the append array only with serialized, monotonic resident writes.
      */
-    Status initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through);
+    Status initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through,
+                      bool append_array = false);
 
     /** True for a pathless owner with externally retained redo. */
     bool isResident() const { return residentTables != nullptr; }

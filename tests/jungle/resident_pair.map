@@ -1,0 +1,1 @@
+{ global: resident_live_pair; local: *; };

@@ -65,8 +65,10 @@ std::string LogMgr::getManifestFilename() const {
  * Seed a resident range above the selected partition receipt. A floor is
  * metadata only, never a synthetic record. No filename or file ops are
  * installed and no stale-file scan, registration or reclaimer is started.
+ * The optional sequence array spans the initial file and subsequent rotations.
  */
-Status LogMgr::initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through) {
+Status LogMgr::initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through,
+                      bool append_array) {
     if (mani) return Status::ALREADY_INITIALIZED;
     const DBConfig* cfg = tables.getDbConfig();
     if (tables.getParentDb() != parentDb || !cfg || !cfg->deferRegularRotation() ||
@@ -74,6 +76,8 @@ Status LogMgr::initResident(TableMgr& tables, uint64_t floor, uint64_t redo_thro
                       &parentDb->p->dbConfig != cfg)) ||
         cfg->readOnly || cfg->allowOverwriteSeqNum || cfg->autoLogFlush ||
         cfg->directIoOpt.enabled || !cfg->customManifestPath.empty() ||
+        (append_array && (cfg->logSectionOnly || !cfg->maxEntriesInLogFile ||
+                          cfg->maxEntriesInLogFile > (1u << 20))) ||
         !valid_number(redo_through) || floor >= redo_through) {
         return Status::INVALID_CONFIG;
     }
@@ -86,6 +90,7 @@ Status LogMgr::initResident(TableMgr& tables, uint64_t floor, uint64_t redo_thro
     if (observed != floor) return Status::INVALID_SEQNUM;
 
     opt = LogMgrOptions();
+    opt.appendArray = append_array;
     opt.dbConfig = cfg;
     auto inventory = std::make_unique<LogManifest>(this, nullptr, nullptr);
     auto tail = std::make_unique<LogFile>(this);

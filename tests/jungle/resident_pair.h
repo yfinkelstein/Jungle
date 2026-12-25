@@ -44,13 +44,13 @@ static void prove_pair(unsigned h) {
 
 /** Inspect both DBs before exposing either. On restart, replay exactly
  * (CURRENT, witness] and compare local bounds and all physical versions. */
-static void inspect_pair(unsigned h, bool recover) {
+static void inspect_pair(unsigned h, bool recover, bool array = false) {
     using jungle::checker::Checker;
     prove_pair(h);
     selected_reader = true;
     const string root = h == 2 ? "base/" : "next/";
-    auto* docs = Checker::resident(root + "docs", h, true);
-    auto* lsi = Checker::resident(root + "lsi", h, true, true);
+    auto* docs = Checker::resident(root + "docs", h, true, false, array);
+    auto* lsi = Checker::resident(root + "lsi", h, true, true, array);
     check_pair(docs, lsi, h);
     const auto through = recover ? position("witness") : h;
     Image d, i;
@@ -112,6 +112,7 @@ static void pair_phase(Phase phase) {
         throw std::runtime_error("bad pair admitted");
     }
     if (phase == Phase::PairRecover) return inspect_pair(h, true);
+    if (phase == Phase::PairArrayRecover) return inspect_pair(h, true, true);
     require(h == 2 && fs::create_directory("next"), "unexpected pair parent");
     prove_pair(h);
     auto* docs = Checker::resident("base/docs", h, true);
@@ -185,7 +186,12 @@ static void external_pair(const string& phase, const fs::path& root) {
         return;
     }
     frozen = true;
-    if (phase == "recover") return inventory_phase(Phase::PairRecover);
+    if (phase == "recover") {
+        inventory_phase(Phase::PairRecover);
+        // Preserve the skiplist control and repeat selected-cut replay with a fresh append array.
+        if (position("CURRENT") == 3) inventory_phase(Phase::PairArrayRecover);
+        return;
+    }
     require(position("CURRENT") == 2, "stale parent");
     if (phase == "split") return inventory_phase(Phase::PairSplit);
     if (phase == "prepare") {
@@ -208,3 +214,96 @@ static void external_pair(const string& phase, const fs::path& root) {
     check(jungle::shutdown(), "shutdown external selector");
     require(select_inventory(), "external selection failed");
 }
+
+#ifdef NATIVE_LIVE_PAIR
+/** Run in a private test process whose working directory is the pair root.
+ * The Native owner supplies the only foreground writer and rechecks its durable
+ * anchor and pinned views before the sole selector replacement. Both callbacks
+ * run on this thread. No Jungle pointer or exception crosses the module boundary. */
+extern "C" __attribute__((visibility("default")))
+bool resident_live_pair(void* owner, bool (*advance)(void*),
+                        bool (*admit)(void*, uint64_t, uint64_t)) noexcept {
+    using jungle::checker::Checker;
+    bool initialized = false;
+    try {
+        require(owner && advance && admit && position("CURRENT") == 2 &&
+                position("witness") == 3 && fs::create_directory("next"), "bad live pair parent");
+        resident_case = frozen = true;
+        jungle::GlobalConfig global;
+        global.numCompactorThreads = global.numFlusherThreads = 0;
+        check(jungle::init(global), "initialize live pair");
+        initialized = true;
+        /** On failure abandon this private generation. A new process recovers from CURRENT. */
+        auto close = [](DB* db) { DB::close(db); };
+        std::unique_ptr<DB, decltype(close)> docs(Checker::resident("base/docs", 2, true, false, true), close);
+        std::unique_ptr<DB, decltype(close)> lsi(Checker::resident("base/lsi", 2, true, true, true), close);
+        auto* d = docs.get();
+        auto* i = lsi.get();
+        {
+            Cut prior_docs(d), prior_lsi(i);
+            Image initial, secondary;
+            replay(2, 3, d, i, initial, secondary);
+            /** Park the actual pinned table writer while Native commits and publishes the next set. */
+            auto foreground = [&] {
+                require(d->set(jungle::KV("z", "speculative")) == Status::INVALID_SEQNUM,
+                        "unwitnessed append admitted");
+                require(advance(owner) && position("witness") == 4, "foreground decision failed");
+                Checker::extend(d, 3, 4);
+                Checker::extend(i, 4, 6);
+            };
+            /** Only the installer changes the table directories. Existing pinned readers
+             * keep the old images while logs mask both changes until the last pin retires. */
+            auto publish = [&] {
+                prepare_pair();
+                auto doc = Checker::prepare(d);
+                auto index = Checker::prepare(i, "lsi");
+                Cut old_docs(d), old_index(i);
+                /** Persist the verified Native cut alongside both stores before replacing
+                 * CURRENT. A denied or failed prepare cannot move either recovery floor. */
+                auto select = [&](uint64_t doc_floor, uint64_t index_floor) {
+                    if (!admit(owner, doc_floor, index_floor)) return false;
+                    require(fs::file_size("next/cut") > 0, "missing Native binding");
+                    persist("next/cut");
+                    persist("next");
+                    return select_inventory();
+                };
+                require(!select(3, 3) && position("CURRENT") == 2 &&
+                        Checker::images(old_docs.view) == 2 && Checker::images(old_index.view) == 2,
+                        "partial cut accepted");
+                require(select(initial.floor, secondary.floor),
+                        "Native checkpoint changed before adoption");
+                Image latest, latest_lsi;
+                replay(0, 4, nullptr, nullptr, latest, latest_lsi);
+                Checker::adopt(d, std::move(doc), latest, jungle::get_murmur_hash(jungle::SizedBuf("p"), 2));
+                check_pair(old_docs.view, old_index.view, 4);
+                Checker::adopt(i, std::move(index), latest_lsi,
+                               jungle::get_murmur_hash(jungle::SizedBuf("red/p"), 2));
+                Cut after_docs(d), after_index(i);
+                require(Checker::images(after_docs.view) == 3 && Checker::images(after_index.view) == 3 &&
+                        Checker::images(old_docs.view) == 2 && Checker::images(old_index.view) == 2,
+                        "mixed table directories");
+                check_pair(after_docs.view, after_index.view, 4);
+                check_pair(old_docs.view, old_index.view, 4);
+            };
+            stage_overlap(d, i, false, publish, foreground);
+            check_pair(prior_docs.view, prior_lsi.view, 2);
+        }
+        Checker::retirePairHead(d, 3);
+        Checker::retirePairHead(i, 4);
+        check_pair(d, i, 4);
+        require(d->set(jungle::KV("z", "speculative")) == Status::INVALID_SEQNUM &&
+                !headers && !markers && !other_bytes, "unwitnessed tail or serving WAL");
+        check(DB::close(docs.release()), "close adopted documents");
+        check(DB::close(lsi.release()), "close adopted index");
+        initialized = false;
+        check(jungle::shutdown(), "stop live pair");
+        return true;
+    } catch (const std::exception& error) {
+        fprintf(stderr, "live pair rejected: %s\n", error.what());
+    } catch (...) {
+        fprintf(stderr, "live pair rejected by owner\n");
+    }
+    if (initialized) jungle::shutdown();
+    return false;
+}
+#endif
