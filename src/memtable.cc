@@ -549,13 +549,15 @@ void MemTable::addToByKeyIndex(Record* rec) {
         return;
     }
 
-    delete rec_node;
     auto* existing = _get_entry(duplicate, RecNode, snode);
     {
         mGuard l(existing->recListLock);
-        existing->recList->push_back(rec);
+        // The unlinked candidate is private. Both lists use the default allocator,
+        // so move its prepared version to the tail without allocating another cell.
+        existing->recList->splice(existing->recList->end(), *rec_node->recList);
     }
     skiplist_release_node(duplicate);
+    delete rec_node;
 }
 
 Status MemTable::addToBySeqIndex(Record* rec, Record*& prev_rec_out) {
