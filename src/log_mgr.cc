@@ -1477,13 +1477,14 @@ Status LogMgr::flush(const FlushOptions& options,
 
     // Grab all logs and pass them to table manager
     uint64_t ln_from, ln_to, ln_to_original;
-    mani->getLastFlushedLog(ln_from);
+    EP( mani->getLastFlushedLog(ln_from) );
     if (options.beyondLastSync) {
         // Upto the latest log.
-        mani->getMaxLogFileNum(ln_to);
+        EP( mani->getMaxLogFileNum(ln_to) );
     } else {
         // Upto the last synced log.
-        mani->getLastSyncedLog(ln_to);
+        s = mani->getLastSyncedLog(ln_to);
+        if (!s && s != Status::NOT_INITIALIZED) return s;
     }
 
     if (ln_to == NOT_INITIALIZED) {
@@ -1494,6 +1495,16 @@ Status LogMgr::flush(const FlushOptions& options,
         // Flush (logs -> tables) never happend.
         // Flush from the first log file.
         EP( mani->getMinLogFileNum(ln_from) );
+    }
+
+    {   // Compare given seq with the last flushed seq.
+        LogFileInfoGuard ll(mani->getLogFileInfoP(ln_from, true));
+        if (ll.empty() || ll->isRemoved()) return Status::LOG_FILE_NOT_FOUND;
+        uint64_t last_flushed_seq = ll->file->getFlushedSeqNum();
+        if (valid_number(last_flushed_seq) && last_flushed_seq >= seq_num) {
+            // Already flushed. Do nothing.
+            return Status::ALREADY_FLUSHED;
+        }
     }
 
     ln_to_original = ln_to;
@@ -1517,6 +1528,7 @@ Status LogMgr::flush(const FlushOptions& options,
         //   incorrect sequence number.
         while (true) {
             LogFileInfoGuard ll(mani->getLogFileInfoP(ln_to, true));
+            if (ll.empty() || ll->isRemoved()) return Status::LOG_FILE_NOT_FOUND;
             if (options.beyondLastSync) {
                 seq_num_local = ll->file->getMaxSeqNum();
             } else {
@@ -1538,22 +1550,20 @@ Status LogMgr::flush(const FlushOptions& options,
         }
 
     } else {
-        // Not all logs, need to adjust `ln_to`.
-        seq_num_local = seq_num;
-        // If in purge only mode, don't need to load mem table.
-        mani->getLogFileNumBySeq(seq_num_local, ln_to, options.purgeOnly);
+        // Keep the visible batch barrier. Never retire the entire inventory
+        // on a failed range lookup for a partial table flush. A caller may
+        // still request a ceiling beyond the last available record.
+        s = mani->getLogFileNumBySeq(seq_num_local, ln_to, options.purgeOnly);
+        if (!s && !options.purgeOnly) {
+            if (s != Status::LOG_FILE_NOT_FOUND) return s;
+            LogFileInfoGuard tail(mani->getLogFileInfoP(ln_to, true));
+            if (tail.empty() || tail->isRemoved()) return s;
+            const uint64_t max_seq = tail->file->getMaxSeqNum();
+            if (!valid_number(max_seq) || max_seq >= seq_num_local) return s;
+        }
     }
     _log_debug(myLog, "Given seq upto %s, actual seq upto %ld",
                _seq_str(seq_num).c_str(), seq_num_local);
-
-    {   // Compare given seq with the last flushed seq.
-        LogFileInfoGuard ll(mani->getLogFileInfoP(ln_from, true));
-        uint64_t last_flushed_seq = ll->file->getFlushedSeqNum();
-        if (valid_number(last_flushed_seq) && last_flushed_seq >= seq_num) {
-            // Already flushed. Do nothing.
-            return Status::ALREADY_FLUSHED;
-        }
-    }
 
     // A direct table flush can outrun sync. Materialize the file that
     // survives retirement before advancing its durable sequence bounds.
@@ -1565,17 +1575,25 @@ Status LogMgr::flush(const FlushOptions& options,
 
     uint64_t num_records_flushed = 0;
     if (!options.purgeOnly) {
+        // The batch borrows records through the last L0 writer's completion.
+        std::list<LogFileInfoGuard> sources;
         std::list<Record*> records;
         std::list<uint64_t> checkpoints;
         bool increasing_order = true;
 
         for (uint64_t ii = ln_from; ii <= ln_to; ++ii) {
-            LogFileInfoGuard ll(mani->getLogFileInfoP(ii));
-            s = ll->file->getLogsToFlush( seq_num_local,
-                                          records,
-                                          options.beyondLastSync );
-            if (!s) _log_warn(myLog, "s: %d", s);
-            ll->file->getCheckpoints(seq_num_local, checkpoints);
+            sources.emplace_back(mani->getLogFileInfoP(ii));
+            auto& ll = sources.back();
+            if (ll.empty() || ll->isRemoved()) return Status::LOG_FILE_NOT_FOUND;
+            if (ll->file->isMemTablePurged()) return Status::NOT_INITIALIZED;
+
+            // A recovered empty predecessor must not trim earlier records.
+            // A repeated flush can also revisit an already covered tail.
+            if (ll->file->hasLogRecords()) {
+                s = ll->file->getLogsToFlush(seq_num_local, records, options.beyondLastSync);
+                if (!s && s != Status::ALREADY_PURGED) return s;
+            }
+            EP( ll->file->getCheckpoints(seq_num_local, checkpoints) );
             increasing_order = increasing_order && ll->file->isIncreasingOrder();
         }
         num_records_flushed = records.size();

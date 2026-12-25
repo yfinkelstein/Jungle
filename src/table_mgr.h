@@ -342,7 +342,8 @@ public:
         return allowCompaction || tableAdjInProgress;
     }
 
-    void setTableFile(std::list<Record*>& batch,
+    /** Write one pinned L0 partition and propagate any batch failure to its caller. */
+    Status setTableFile(std::list<Record*>& batch,
                       std::list<uint64_t>& checkpoints,
                       bool bulk_load_mode,
                       TableFile* table_file,

@@ -161,6 +161,8 @@ struct TableWriterArgs {
     EventAwaiter callerAwaiter;
     std::atomic<bool> stopSignal;
     TableWritePayload payload;
+    /** L0 result published by payload.reset() and read before returning the worker lease. */
+    Status batchResult;
     SimpleLogger* myLog;
 };
 

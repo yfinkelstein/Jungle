@@ -23,21 +23,18 @@ limitations under the License.
 
 namespace jungle {
 
-// Used for log -> L0 flush.
-void TableMgr::setTableFile( std::list<Record*>& batch,
-                             std::list<uint64_t>& checkpoints,
-                             bool bulk_load_mode,
-                             TableFile* table_file,
-                             uint32_t target_hash,
-                             const SizedBuf& min_key,
-                             const SizedBuf& next_min_key )
+/** The flush owns the records and the target until every partition has completed. */
+Status TableMgr::setTableFile(std::list<Record*>& batch,
+                              std::list<uint64_t>& checkpoints,
+                              bool bulk_load_mode,
+                              TableFile* table_file,
+                              uint32_t target_hash,
+                              const SizedBuf& min_key,
+                              const SizedBuf& next_min_key)
 {
-    table_file->setBatch( batch,
-                          checkpoints,
-                          min_key,
-                          next_min_key,
-                          target_hash,
-                          bulk_load_mode );
+    Status s;
+    EP( table_file->setBatch(batch, checkpoints, min_key, next_min_key,
+                             target_hash, bulk_load_mode) );
 
     if (myLog->debugAllowed()) {
         _log_debug( myLog,
@@ -47,6 +44,7 @@ void TableMgr::setTableFile( std::list<Record*>& batch,
                     min_key.toReadableString().c_str(),
                     next_min_key.toReadableString().c_str() );
     }
+    return s;
 }
 
 // Used for in-place/inter-level compaction, split/merge.
@@ -201,7 +199,7 @@ Status TableMgr::setBatchHash( std::list<Record*>& batch,
                                bool bulk_load_mode )
 {
     Status s;
-    std::list<TableInfo*> target_tables;
+    std::vector<TableInfo*> target_tables;
 
     DBMgr* db_mgr = DBMgr::getWithoutInit();
     DebugParams d_params = db_mgr->getDebugParams();
@@ -212,8 +210,26 @@ Status TableMgr::setBatchHash( std::list<Record*>& batch,
     size_t num_partitions = getNumL0Partitions();
     size_t max_writers = getDbConfig()->getMaxParallelWriters();
 
+    // Pin all destinations under L0Lock before dispatch. A missing normal
+    // table would silently drop that partition and invalidate the flush.
+    if (!num_partitions) return Status::TABLE_NOT_FOUND;
+    target_tables.reserve(num_partitions);
+    for (size_t hash = 0; hash < num_partitions; ++hash) {
+        std::list<TableInfo*> tables;
+        s = mani->getL0Tables(hash, tables);
+        TableInfo* target = s ? getSmallestNormalTable(tables, hash) : nullptr;
+        for (TableInfo* table : tables) {
+            if (table != target) table->done();
+        }
+        if (!target) {
+            if (s) s = Status::TABLE_NOT_FOUND;
+            break;
+        }
+        target_tables.push_back(target);
+    }
+
     // For the case where `num_partitions > num_writers`.
-    for (size_t ii = 0; ii < num_partitions; ) {
+    for (size_t ii = 0; s && ii < num_partitions; ) {
         size_t upto_orig = std::min(ii + max_writers, num_partitions);
 
         // NOTE: request `req_writers - 1`, as the other one is this thread.
@@ -236,40 +252,24 @@ Status TableMgr::setBatchHash( std::list<Record*>& batch,
                                       : &local_args;
             w_args->callerAwaiter.reset();
 
-            // Find target table for the given hash number.
-            std::list<TableInfo*> tables;
-            s = mani->getL0Tables(jj, tables);
-            if (!s) continue;
-
-            TableInfo* target_table = getSmallestNormalTable(tables, jj);
-            if (!target_table) {
-                // Target table does not exist, skip.
-                for (TableInfo*& entry: tables) entry->done();
-                continue;
-            }
-
             w_args->payload = TableWritePayload( this,
                                                  &batch,
                                                  &checkpoints,
-                                                 target_table->file,
+                                                 target_tables[jj]->file,
                                                  jj,
                                                  bulk_load_mode );
-            // Release all tables except for the target.
-            for (TableInfo*& entry: tables) {
-                if (entry != target_table) entry->done();
-            }
-            target_tables.push_back(target_table);
-
             if (leased_thread) {
                 // Leased threads.
                 w_args->invoke();
             } else {
                 // This thread.
                 TableWriterMgr::doTableWrite(w_args);
+                s = w_args->batchResult;
             }
         }
 
-        // Wait for each worker.
+        // Even on failure, join every borrower before releasing the batch
+        // or reusing a writer. The empty flag publishes its batch result.
         for (size_t jj = ii; jj < upto - 1; ++jj) {
             size_t worker_idx = jj - ii;
             TableWriterArgs* w_args = &twh.leasedWriters[worker_idx]->writerArgs;
@@ -277,9 +277,10 @@ Status TableMgr::setBatchHash( std::list<Record*>& batch,
                 w_args->callerAwaiter.wait_ms(1000);
                 w_args->callerAwaiter.reset();
             }
+            if (s) s = w_args->batchResult;
         }
 
-        if ( db_mgr &&
+        if ( s && db_mgr &&
              db_mgr->isDebugCallbackEffective() &&
              d_params.tableSetBatchCb ) {
             DebugParams::GenericCbParams p;
@@ -290,9 +291,9 @@ Status TableMgr::setBatchHash( std::list<Record*>& batch,
     }
 
     // Release all target tables.
-    for (TableInfo*& entry: target_tables) entry->done();
+    for (TableInfo* entry: target_tables) entry->done();
 
-    return Status();
+    return s;
 }
 
 } // namespace jungle

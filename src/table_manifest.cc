@@ -294,9 +294,9 @@ Status TableManifest::store(bool call_fsync) {
     // +---
     // | Level entry,                   ...
     // +--- N times
-    ss.putU64(maxTableNum.load(MOR));
+    EP( ss.putU64(maxTableNum.load(MOR)) );
     uint32_t num_levels = levels.size();
-    ss.putU32(num_levels);
+    EP( ss.putU32(num_levels) );
 
     for (size_t ii=0; ii<num_levels; ++ii) {
         //   << Level entry format >>
@@ -312,12 +312,14 @@ Status TableManifest::store(bool call_fsync) {
         //   mismatch is detected.
         size_t num_tables = l_info->numTables.load(MOR);
         size_t pos_num_tables = ss.pos();
-        ss.putU32(num_tables);
+        EP( ss.putU32(num_tables) );
 
         size_t num_tables_counted = 0;
         skiplist_node* cursor = skiplist_begin(l_info->tables);
         while (cursor) {
-            num_tables_counted++;
+            // Keep the traversal pin balanced on every serialization error.
+            std::unique_ptr<skiplist_node, decltype(&skiplist_release_node)>
+                pin(cursor, skiplist_release_node);
 
             //   << Table entry format >>
             // Table number,                        8 bytes
@@ -333,27 +335,26 @@ Status TableManifest::store(bool call_fsync) {
             // Do not save if this file is COMPACT_DST:
             //  it means that this file is incomplete yet.
             if (t_info->isValid()) {
-                ss.putU64(t_info->number);
+                ++num_tables_counted;
+                EP( ss.putU64(t_info->number) );
                 if ( t_info->level == 0 ) {
                     // Level-0 (hash):
                     // hash num             4 bytes
                     // file status + flags  4 bytes
-                    ss.putU32(sizeof(t_info->hashNum) + sizeof(uint32_t));
-                    ss.putU32(t_info->hashNum);
-                    ss.putU32((uint32_t)t_info->status.load());
+                    EP( ss.putU32(sizeof(t_info->hashNum) + sizeof(uint32_t)) );
+                    EP( ss.putU32(t_info->hashNum) );
+                    EP( ss.putU32((uint32_t)t_info->status.load()) );
 
                 } else {
                     // Level-1+: append min key.
-                    ss.putU32(t_info->minKey.size);
-                    ss.put(t_info->minKey.data, t_info->minKey.size);
+                    EP( ss.putU32(t_info->minKey.size) );
+                    EP( ss.put(t_info->minKey.data, t_info->minKey.size) );
                 }
-                t_info->file->appendCheckpoints(ss);
+                EP( t_info->file->appendCheckpoints(ss) );
             }
 
             cursor = skiplist_next(l_info->tables, cursor);
-            skiplist_release_node(&t_info->snode);
         }
-        if (cursor) skiplist_release_node(cursor);
 
         if (num_tables_counted != num_tables) {
             // Adjust and overwrite.
@@ -362,16 +363,16 @@ Status TableManifest::store(bool call_fsync) {
                       ii, num_tables, num_tables_counted);
             size_t cur_pos = ss.pos();
             ss.pos(pos_num_tables);
-            ss.putU32(num_tables_counted);
+            EP( ss.putU32(num_tables_counted) );
             ss.pos(cur_pos);
         }
     }
 
     // Footer.
-    ss.put(TABMANI_FOOTER, 8);
+    EP( ss.put(TABMANI_FOOTER, 8) );
 
     // Version.
-    ss.putU32(TABMANI_VERSION);
+    EP( ss.putU32(TABMANI_VERSION) );
 
     // CRC32
     size_t ctx_size = ss.pos();
@@ -380,13 +381,13 @@ Status TableManifest::store(bool call_fsync) {
     RwSerializer ss_read(fOps, mFile);
     SizedBuf temp_buf(ctx_size);
     SizedBuf::Holder h_temp_buf(temp_buf);
-    ss_read.get(temp_buf.data, temp_buf.size);
+    EP( ss_read.get(temp_buf.data, temp_buf.size) );
     uint32_t crc_val = crc32_8(temp_buf.data, temp_buf.size, 0);
 
-    ss.putU32(crc_val);
+    EP( ss.putU32(crc_val) );
 
     // Should truncate tail.
-    fOps->ftruncate(mFile, ss.pos());
+    EP( fOps->ftruncate(mFile, ss.pos()) );
 
     if (call_fsync) {
         s = fOps->fsync(mFile);

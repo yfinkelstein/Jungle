@@ -490,27 +490,19 @@ Status TableFile::saveBloomFilter(const std::string& filename,
     FileHandle* b_file = nullptr;
     EP( fOps->open(&b_file, filename.c_str()) );
 
-   try {
-    size_t data_size = bf->size() / 8;
-    SizedBuf buf( sizeof(uint32_t) * 2);
+    const size_t data_size = bf->size() / 8;
+    SizedBuf buf(sizeof(uint32_t) * 2);
     SizedBuf::Holder h_buf(buf);
-
     RwSerializer ss(buf);
     ss.putU32(0);
     ss.putU32(data_size);
-    TC( fOps->pwrite(b_file, buf.data, buf.size, 0) );
-    TC( fOps->pwrite(b_file, bf->getPtr(), data_size, buf.size) );
-    if (call_fsync) fOps->fsync(b_file);
 
-    EP( fOps->close(b_file) );
+    s = fOps->pwrite(b_file, buf.data, buf.size, 0);
+    if (s) s = fOps->pwrite(b_file, bf->getPtr(), data_size, buf.size);
+    if (s && call_fsync) s = fOps->fsync(b_file);
+    const Status closed = fOps->close(b_file);
     DELETE(b_file);
-    return Status::OK;
-
-   } catch (Status s) {
-    EP( fOps->close(b_file) );
-    DELETE(b_file);
-    return Status::OK;
-   }
+    return s ? closed : s;
 }
 
 Status TableFile::changeOptions(const TableFileOptions& new_opt) {
@@ -690,7 +682,9 @@ Status TableFile::setCheckpoint(Record* rec,
              (prev_seqnum <= chk && remaining_all) ) {
             // Commit for the checkpoint.
             fdb_seqnum_t commit_seqnum;
-            fdb_get_kvs_seqnum(writer->db, &commit_seqnum);
+            if (fdb_get_kvs_seqnum(writer->db, &commit_seqnum) != FDB_RESULT_SUCCESS) {
+                return Status::FDB_COMMIT_FAIL;
+            }
             EP( writer->commit() );
 
             addCheckpoint(chk, commit_seqnum);
@@ -983,6 +977,7 @@ Status TableFile::setBatch(std::list<Record*>& batch,
                            uint32_t target_hash,
                            bool bulk_load_mode)
 {
+    Status s;
     Timer tt;
     const DBConfig* db_config = tableMgr->getDbConfig();
 
@@ -1012,13 +1007,12 @@ Status TableFile::setBatch(std::list<Record*>& batch,
 
         // Append all checkpoints that
         //  `record[n-1] seqnum <= chk < record[n] seqnum`
-        setCheckpoint(rec, prev_seqnum, checkpoints);
+        EP( setCheckpoint(rec, prev_seqnum, checkpoints) );
 
         if (rec->isCmd()) continue;
 
         uint64_t offset_out = 0;
-        Status s = setSingle(hash_val, *rec, offset_out);
-        if (!s) return s;
+        EP( setSingle(hash_val, *rec, offset_out) );
 
         if (rec->isDel()) del_count++;
         else set_count++;
@@ -1029,24 +1023,25 @@ Status TableFile::setBatch(std::list<Record*>& batch,
         if ( db_config->preFlushDirtySize &&
              db_config->preFlushDirtySize < total_dirty ) {
             Timer flush_time;
-            fdb_sync_file(writer->dbFile);
+            EP( sync() );
             total_dirty = 0;
             time_for_flush_us += flush_time.getUs();
         }
     }
 
     // Set all remaining (record[n] <= chk) checkpoints.
-    setCheckpoint(nullptr, prev_seqnum, checkpoints, true);
+    EP( setCheckpoint(nullptr, prev_seqnum, checkpoints, true) );
 
     // Save bloom filter.
     // WARNING: Writing bloom filter SHOULD BE DONE BEFORE COMMIT.
     Timer tt_bf;
-    if (bfByKey) saveBloomFilter(filename + ".bf", bfByKey, true);
+    if (bfByKey) {
+        EP( saveBloomFilter(filename + ".bf", bfByKey, true) );
+    }
     uint64_t bf_elapsed = tt_bf.getUs();
 
     if (!bulk_load_mode) {
         // Commit and update index node (not in bulk load mode).
-        Status s;
         EP( writer->commit() );
         EP( updateSnapshot() );
     }
@@ -1088,7 +1083,7 @@ Status TableFile::setBatch(std::list<Record*>& batch,
     {
         // Remove all checkpoints earlier than the oldest seqnum.
         uint64_t oldest_seq = 0;
-        getOldestSnapMarker(oldest_seq);
+        EP( getOldestSnapMarker(oldest_seq) );
 
         mGuard l(chkMapLock);
         auto entry = chkMap.begin();
@@ -1626,12 +1621,13 @@ Status TableFile::getByOffset(DB* snap_handle,
 Status TableFile::appendCheckpoints(RwSerializer& file_s)
 {
     mGuard l(chkMapLock);
-    file_s.putU32(chkMap.size());
+    Status s;
+    EP( file_s.putU32(chkMap.size()) );
     for (auto& entry: chkMap) {
         uint64_t chk = entry.first;
         uint64_t fdb_seq = entry.second;
-        file_s.putU64(chk);
-        file_s.putU64(fdb_seq);
+        EP( file_s.putU64(chk) );
+        EP( file_s.putU64(fdb_seq) );
     }
     return Status();
 }

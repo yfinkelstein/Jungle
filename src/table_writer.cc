@@ -150,7 +150,7 @@ void TableWriterMgr::doTableWrite(TableWriterArgs* args) {
     if (args->payload.batch) {
         // Batch is given.
         SizedBuf empty_key;
-        args->payload.targetTableMgr->setTableFile
+        args->batchResult = args->payload.targetTableMgr->setTableFile
             ( *args->payload.batch,
               *args->payload.checkpoints,
               args->payload.bulkLoadMode,

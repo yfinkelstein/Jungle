@@ -62,10 +62,43 @@ static bool manifest_fd(int fd, bool backup = false) {
     return name && !strcmp(name, backup ? "/log0000_manifest.bak" : "/log0000_manifest");
 }
 
-/** Reject the selected manifest fsync only in the selected foreground flush. */
+/** Select a single table-stage failure in the isolated synchronous flush below. */
+enum class TableFault { None, Gather, WorkerBloom, InlineBloom, Commit, Manifest, Backup };
+/** All table writers see the injected fault until flushLogs has joined them. */
+static std::atomic<TableFault> table_fault{TableFault::None};
+/** Distinguish the inline partition from its leased peer. */
+static thread_local bool flush_caller = false;
+/** Count actual matching calls so a missing interception cannot pass. */
+static std::atomic<unsigned> table_hits{0};
+
+/** Match only the selected L0 writer or table inventory during fault injection. */
+static bool fail_table_sync(int fd, TableFault fault) {
+    char path[64], target[4096];
+    snprintf(path, sizeof(path), "/proc/self/fd/%d", fd);
+    const auto n = readlink(path, target, sizeof(target) - 1);
+    if (n < 0) return false;
+    target[n] = 0;
+    const auto* name = strrchr(target, '/');
+    if (!name) return false;
+    if (fault == TableFault::Commit) {
+        return !flush_caller && !strncmp(name, "/table0000_", 11) && strlen(name) == 19;
+    }
+    if (fault == TableFault::Manifest) return !strcmp(name, "/table0000_manifest");
+    if (fault == TableFault::Backup) return !strcmp(name, "/table0000_manifest.bak");
+    return !strncmp(name, "/table0000_", 11) && n >= 3 && !strcmp(target + n - 3, ".bf") &&
+           flush_caller == (fault == TableFault::InlineBloom);
+}
+
+/** Reject only the selected log or table operation and forward all other syncs. */
 extern "C" int fsync(int fd) {
     using Sync = int (*)(int);
     static auto real_sync = reinterpret_cast<Sync>(dlsym(RTLD_NEXT, "fsync"));
+    const auto fault = table_fault.load();
+    if (fault != TableFault::None && fail_table_sync(fd, fault)) {
+        ++table_hits;
+        errno = EIO;
+        return -1;
+    }
     if ((manifest_fault == ManifestFault::Sync && manifest_fd(fd)) ||
         (manifest_fault == ManifestFault::BackupSync && manifest_fd(fd, true))) {
         ++manifest_hits;
@@ -122,6 +155,109 @@ extern "C" int ftruncate(int fd, off_t length) {
 namespace sync_and_flush_test {
 
 #ifdef __linux__
+/** A missing lower range must never fall through to retiring all later logs.
+ * An upper bound past the tail still flushes the available prefix. */
+int table_flush_sparse_range_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.maxEntriesInLogFile = 1;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->setSN(10, jungle::KV("a", "first")));
+    CHK_Z(db->setSN(20, jungle::KV("b", "last")));
+    CHK_Z(db->sync(true));
+    CHK_EQ(jungle::Status::LOG_FILE_NOT_FOUND, db->flushLogs({}, 5).getValue());
+    CHK_Z(db->flushLogs({}, 25));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    jungle::SizedBuf value;
+    jungle::SizedBuf::Holder hold(value);
+    CHK_Z(db->get("a", value));
+    CHK_EQ(std::string("first"), value.toString());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
+/** A partial L0 write must leave the previous log boundaries intact. Retry the
+ * same range, retire its logs and reopen with the value and tombstone in tables. */
+int table_flush_failure_test(TableFault fault) {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    global.numTableWriters = 1;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    config.directIoOpt.enabled = false;
+    config.maxEntriesInLogFile = 2;
+    config.numL0Partitions = 2;
+    config.maxParallelWritesPerJob = 2;
+    config.bloomFilterBitsPerUnit = 10;
+    config.deferRotationManifestForExternalRedo = true;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(db->set(jungle::KV("a", "old")));
+    CHK_Z(db->set(jungle::KV("b", "old")));
+    CHK_Z(db->sync(true));
+    CHK_Z(db->flushLogs());
+    CHK_Z(db->set(jungle::KV("a", "new")));
+    CHK_Z(db->del(jungle::SizedBuf("b")));
+    CHK_Z(db->set(jungle::KV("c", "tail")));
+
+    jungle::FlushOptions flush;
+    // Ask for a specific unsynced segment to exercise a real gather error.
+    const bool gather = fault == TableFault::Gather;
+    flush.beyondLastSync = !gather;
+    table_hits = 0;
+    flush_caller = true;
+    table_fault = gather ? TableFault::None : fault;
+    const auto status = gather ? db->flushLogs(flush, 5) : db->flushLogs(flush);
+    table_fault = TableFault::None;
+    flush_caller = false;
+    CHK_EQ(gather ? 0u : 1u, table_hits.load());
+    if (gather) {
+        CHK_EQ(jungle::Status::LOG_NOT_SYNCED, status.getValue());
+    } else if (fault == TableFault::Commit) {
+        CHK_EQ(jungle::Status::FDB_COMMIT_FAIL, status.getValue());
+    }
+    CHK_FALSE(status.ok());
+    uint64_t seq = 0;
+    CHK_Z(db->getLastFlushedSeqNum(seq));
+    CHK_EQ(2u, seq);
+    CHK_Z(db->getLastSyncedSeqNum(seq));
+    CHK_EQ(2u, seq);
+    CHK_TRUE(TestSuite::exist(path + "/log0000_00000000"));
+
+    flush.beyondLastSync = true;
+    CHK_Z(db->flushLogs(flush));
+    CHK_Z(db->getLastFlushedSeqNum(seq));
+    CHK_EQ(5u, seq);
+    CHK_Z(db->getLastSyncedSeqNum(seq));
+    CHK_EQ(5u, seq);
+    CHK_Z(db->flushLogs(flush));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    jungle::SizedBuf a, b, c;
+    jungle::SizedBuf::Holder hold_a(a), hold_b(b), hold_c(c);
+    CHK_Z(db->get("a", a));
+    CHK_EQ(std::string("new"), a.toString());
+    CHK_EQ(jungle::Status::KEY_NOT_FOUND, db->get("b", b).getValue());
+    CHK_Z(db->get("c", c));
+    CHK_EQ(std::string("tail"), c.toString());
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 /** Verify two durable keys after an interrupted inventory shrink and a quiet retry.
  * No snapshot pins the retired log. Both copies precede close and its implicit sync. */
 int manifest_shrink_test(bool deferred, ManifestFault fault) {
@@ -1384,6 +1520,13 @@ int main(int argc, char** argv) {
 
     //ts.options.printTestMessage = true;
 #ifdef __linux__
+    ts.doTest("table flush sparse range", table_flush_sparse_range_test);
+    ts.doTest("table flush gather failure", table_flush_failure_test, TableFault::Gather);
+    ts.doTest("table flush worker commit failure", table_flush_failure_test, TableFault::Commit);
+    ts.doTest("table flush worker bloom failure", table_flush_failure_test, TableFault::WorkerBloom);
+    ts.doTest("table flush inline bloom failure", table_flush_failure_test, TableFault::InlineBloom);
+    ts.doTest("table flush manifest failure", table_flush_failure_test, TableFault::Manifest);
+    ts.doTest("table flush backup failure", table_flush_failure_test, TableFault::Backup);
     for (bool deferred : {false, true}) {
         const std::string prefix = deferred ? "manifest shrink recovery deferred " :
                                               "manifest shrink recovery eager ";
