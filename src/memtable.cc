@@ -231,7 +231,7 @@ FlagType identify_type(uint64_t flags) {
     return FlagType::UNKNOWN;
 }
 
-/** Single-writer ownership for regular, fresh serving stores. The directory
+/** Single-writer ownership for regular serving stores. The directory
  * never moves. A reader holding a log pin may use all slots below its acquired
  * count until the pin is released, including during subsequent chunk growth. */
 struct MemTable::SequenceArray {
@@ -244,7 +244,7 @@ struct MemTable::SequenceArray {
     /** Release-published length of the initialized immutable prefix. */
     std::atomic<size_t> count{0};
 
-    /** The fresh-store factory bounds capacity before construction. */
+    /** The serving open bounds capacity before construction. */
     explicit SequenceArray(size_t capacity)
         : limit(capacity), chunks((capacity + width - 1) / width) {}
 
@@ -1043,7 +1043,17 @@ Status MemTable::loadRecord(RwSerializer& rws,
         return Status();
     }
     Record* prev_rec = nullptr;
-    addToBySeqIndex(rec, prev_rec);
+    if (sequenceArray) {
+        // Replay owns the table exclusively until the manifest publishes this log.
+        const size_t n = getNumLogs();
+        if (rec->isCmd() || !valid_number(rec->seqNum) || !rec->seqNum ||
+            (n && rec->seqNum <= sequenceArray->at(n - 1)->seqNum)) {
+            throw Status(Status::INVALID_MODE);
+        }
+        TC( sequenceArray->reserve() );
+    } else {
+        addToBySeqIndex(rec, prev_rec);
+    }
     if (prev_rec) {
         mGuard l(staleLogsLock);
         staleLogs.push_back(prev_rec);
@@ -1057,6 +1067,7 @@ Status MemTable::loadRecord(RwSerializer& rws,
         return Status();
     }
     addToByKeyIndex(rec);
+    if (sequenceArray) sequenceArray->publish(rec);
 
     return Status();
 
@@ -1192,7 +1203,7 @@ Status MemTable::load(RwSerializer& rws,
                   "as some log entries are missing. "
                   "File size %zu, last read pos %zu, padding_start_pos %s. "
                   "Loaded last_seq %s, record %ld, flush marker %ld, chk %ld, "
-                  "skiplist %zu. Expected min seq %s, synced_seq %s, "
+                  "records %zu. Expected min seq %s, synced_seq %s, "
                   "flushed_seq %s. %lu us elapsed, error code %s, message %s",
                   logFile->filename.c_str(), logFile->getLogFileNum(),
                   filesize, rws.pos(), _seq_str(padding_start_pos).c_str(),
@@ -1200,7 +1211,7 @@ Status MemTable::load(RwSerializer& rws,
                   num_record,
                   num_flush,
                   num_chk,
-                  skiplist_get_size(idxBySeq),
+                  getNumLogs(),
                   _seq_str(min_seq).c_str(),
                   _seq_str(synced_seq).c_str(),
                   _seq_str(flushed_seq).c_str(),
@@ -1212,7 +1223,7 @@ Status MemTable::load(RwSerializer& rws,
                   "MemTable for log file %s %ld loading complete with error. "
                   "File size %zu, last read pos %zu, padding_start_pos %s. "
                   "Loaded last_seq %s, record %ld, flush marker %ld, chk %ld, "
-                  "skiplist %zu. Expected min seq %s, synced_seq %s, "
+                  "records %zu. Expected min seq %s, synced_seq %s, "
                   "flushed_seq %s. %lu us elapsed, error code %s, message %s",
                   logFile->filename.c_str(), logFile->getLogFileNum(),
                   filesize, rws.pos(), _seq_str(padding_start_pos).c_str(),
@@ -1220,7 +1231,7 @@ Status MemTable::load(RwSerializer& rws,
                   num_record,
                   num_flush,
                   num_chk,
-                  skiplist_get_size(idxBySeq),
+                  getNumLogs(),
                   _seq_str(min_seq).c_str(),
                   _seq_str(synced_seq).c_str(),
                   _seq_str(flushed_seq).c_str(),
@@ -1232,7 +1243,7 @@ Status MemTable::load(RwSerializer& rws,
                    "MemTable for log file %s %ld loading complete. "
                    "File size %zu, last read pos %zu, padding_start_pos %s. "
                    "Loaded last_seq %s, record %ld, flush marker %ld, chk %ld, "
-                   "skiplist %zu. Expected min seq %s, synced_seq %s, "
+                   "records %zu. Expected min seq %s, synced_seq %s, "
                    "flushed_seq %s. %lu us elapsed, error code %s, message %s",
                    logFile->filename.c_str(), logFile->getLogFileNum(),
                    filesize, rws.pos(), _seq_str(padding_start_pos).c_str(),
@@ -1240,7 +1251,7 @@ Status MemTable::load(RwSerializer& rws,
                    num_record,
                    num_flush,
                    num_chk,
-                   skiplist_get_size(idxBySeq),
+                   getNumLogs(),
                    _seq_str(min_seq).c_str(),
                    _seq_str(synced_seq).c_str(),
                    _seq_str(flushed_seq).c_str(),

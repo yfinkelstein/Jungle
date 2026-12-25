@@ -155,6 +155,74 @@ extern "C" int ftruncate(int fd, off_t length) {
 
 namespace sync_and_flush_test {
 
+/** Both new and retained serving DBs use arrays through rotation and WAL replay.
+ * A rejected capacity change must leave the durable checkpoint intact. */
+int append_sequence_recovery_test(bool seed_array) {
+    using namespace jungle;
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+    DBConfig config;
+    config.maxEntriesInLogFile = 4;
+    DB* db = nullptr;
+    CHK_Z(seed_array ? DB::openAppendArray(&db, path, config) : DB::open(&db, path, config));
+    CHK_EQ(seed_array, db->hasAppendArray());
+    CHK_Z(db->setSN(10, KV("doc", "old")));
+    CHK_Z(db->setSN(20, KV("red/doc", "index")));
+    uint64_t boundary = 0;
+    CHK_Z(db->checkpoint(boundary));
+    CHK_EQ(20u, boundary);
+    CHK_Z(DB::close(db));
+
+    config.maxEntriesInLogFile = 1;
+    CHK_EQ(Status::OUT_OF_RANGE, DB::openAppendArray(&db, path, config).getValue());
+    CHK_TRUE(!db);
+    config.maxEntriesInLogFile = 4;
+    config.deferRotationManifestForExternalRedo = true;
+    CHK_Z(DB::openAppendArray(&db, path, config));
+    CHK_TRUE(db->hasAppendArray());
+    DB* snap = nullptr;
+    CHK_Z(db->openSnapshot(&snap, boundary));
+    CHK_Z(db->set(KV("doc", "new")));
+    CHK_Z(db->del("red/doc"));
+    CHK_Z(db->set(KV("blue/doc", "index")));
+    CHK_TRUE(db->hasAppendArray());
+    CHK_Z(db->sync(true));
+    CHK_Z(db->flushLogs(FlushOptions(), 22));
+    SizedBuf value;
+    SizedBuf::Holder holder(value);
+    CHK_Z(snap->get("doc", value));
+    CHK_EQ(std::string("old"), value.toString());
+    CHK_Z(DB::close(snap));
+    CHK_Z(DB::close(db));
+
+    CHK_Z(DB::openAppendArray(&db, path, config));
+    CHK_TRUE(db->hasAppendArray());
+    CHK_Z(db->getMaxSeqNum(boundary));
+    CHK_EQ(23u, boundary);
+    CHK_Z(db->set(KV("dirty", "close")));
+    CHK_Z(DB::close(db));
+    CHK_Z(DB::open(&db, path, config));
+    CHK_TRUE(!db->hasAppendArray());
+    Record record;
+    Record::Holder release(record);
+    CHK_Z(db->getRecord(24, record));
+    CHK_EQ(std::string("close"), record.kv.value.toString());
+    SizedBuf latest;
+    SizedBuf::Holder free_latest(latest);
+    CHK_Z(db->get("doc", latest));
+    CHK_EQ(std::string("new"), latest.toString());
+    SizedBuf missing;
+    CHK_EQ(Status::KEY_NOT_FOUND, db->get("red/doc", missing).getValue());
+    CHK_Z(DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 /** The same individual writes, direct table cuts and WAL barriers run on both
  * representations. The old snapshot pins all versions across growth and retirement. */
 int append_sequence_test(bool array) {
@@ -1666,6 +1734,8 @@ using namespace sync_and_flush_test;
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
+    ts.doTest("append sequence retained", append_sequence_recovery_test, false);
+    ts.doTest("append sequence fresh", append_sequence_recovery_test, true);
     ts.doTest("append sequence control", append_sequence_test, false);
     ts.doTest("append sequence array", append_sequence_test, true);
 #ifdef __linux__

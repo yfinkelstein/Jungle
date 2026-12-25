@@ -81,7 +81,7 @@ public:
      */
     uint64_t startSeqnum;
 
-    /** Fresh serving experiment only. Never derived from durability or WAL settings. */
+    /** Serving experiment only. Never derived from durability or WAL settings. */
     bool appendArray = false;
 };
 
@@ -269,10 +269,10 @@ public:
     /** Create an isolated, previously absent serving store for the sequence-array experiment.
      * The caller owns the path exclusively, closes with DB::close and reopens with DB::open. */
     static Status openFreshArray(DB** out, const std::string& path, const DBConfig& config) {
-        return DB::openInternal(out, path, config, true);
+        return DB::openInternal(out, path, config, true, true);
     }
 
-    /** True only for the lifetime of a fresh experimental handle and its snapshots. */
+    /** True only for the lifetime of an experimental handle and its snapshots. */
     bool usesAppendArray() const { return opt.appendArray; }
 
     inline const DBConfig* getDbConfig() const { return opt.dbConfig; }
@@ -285,6 +285,9 @@ public:
     size_t getNumLogFiles();
 
     uint64_t getMinLogFileIndex();
+
+    /** Pin the current log while inspecting its physical sequence index at startup. */
+    bool hasAppendArray();
 
     uint64_t getMaxLogFileIndex();
 

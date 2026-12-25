@@ -149,6 +149,9 @@ public:
 
     bool isMemTablePurged() const { return memtablePurged; }
 
+    /** Caller pins this log for the duration of the index check. */
+    bool hasAppendArray() const;
+
     uint64_t getMemTableSize() const;
 
     /**

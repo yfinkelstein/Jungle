@@ -2312,6 +2312,14 @@ uint64_t LogMgr::getMinLogFileIndex() {
     return log_file_num_out;
 }
 
+/** Inspect only the current writable log. A missing or retired log cannot prove selection. */
+bool LogMgr::hasAppendArray() {
+    uint64_t number;
+    if (!initialized || !mani || !mani->getMaxLogFileNum(number)) return false;
+    LogFileInfoGuard log(mani->getLogFileInfoP(number));
+    return !log.empty() && !log->isRemoved() && log->file->hasAppendArray();
+}
+
 uint64_t LogMgr::getMaxLogFileIndex() {
     if (!initialized || !mani) return NOT_INITIALIZED;
     uint64_t log_file_num_out = NOT_INITIALIZED;

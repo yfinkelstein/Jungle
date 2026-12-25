@@ -642,6 +642,15 @@ Status LogManifest::load(const std::string& path,
                          min_seq, purged_seq, synced_seq);
         if (!s) {
             _s_warn(myLog) << "log file " << l_file_num << " read error: " << s;
+            // An incompatible array is not a torn WAL tail. Never accept a partial
+            // prefix or restore an older manifest to bypass an index build failure.
+            if (logMgr->usesAppendArray() &&
+                (s == Status::INVALID_MODE || s == Status::OUT_OF_RANGE ||
+                 s == Status::ALLOCATION_FAILURE)) {
+                logFileCorrupted = true;
+                delete l_file;
+                throw s;
+            }
             if ( s == Status::FILE_NOT_EXIST ||
                  s == Status::CHECKSUM_ERROR ) {
                 if ( !first_file_read &&

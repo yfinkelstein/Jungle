@@ -54,9 +54,14 @@ Status DB::open(DB** ptr_out,
     return openInternal(ptr_out, path, db_config, false);
 }
 
-/** Reject existing stores and incompatible modes before constructing an experimental manager. */
+/** Retain normal manifest recovery while selecting arrays for both replay and rotation. */
+Status DB::openAppendArray(DB** out, const std::string& path, const DBConfig& config) {
+    return openInternal(out, path, config, true);
+}
+
+/** The prototype factory alone requires an absent path. All array opens require exclusivity. */
 Status DB::openInternal(DB** ptr_out, const std::string& path, const DBConfig& db_config,
-                        bool append_array)
+                        bool append_array, bool fresh_only)
 {
     if (!ptr_out || path.empty() || !db_config.isValid()) {
         return Status::INVALID_PARAMETERS;
@@ -72,7 +77,7 @@ Status DB::openInternal(DB** ptr_out, const std::string& path, const DBConfig& d
             return Status::INVALID_CONFIG;
         }
         FileOpsPosix files;
-        if (files.exist(path)) return Status::ALREADY_EXIST;
+        if (fresh_only && files.exist(path)) return Status::ALREADY_EXIST;
     }
     DBMgr* db_mgr = DBMgr::get();
     std::string empty_kvs_name;
@@ -206,6 +211,11 @@ Status DB::openInternal(DB** ptr_out, const std::string& path, const DBConfig& d
     delete db;
     return s;
    }
+}
+
+/** Report the index actually installed in the active log, independent of requested options. */
+bool DB::hasAppendArray() const {
+    return p->logMgr->hasAppendArray();
 }
 
 bool DB::isLogSectionMode(const std::string& path) {

@@ -268,7 +268,7 @@ Status LogFile::loadMemTable() {
     (void)ver_file;
 
     // Load to MemTable.
-    mTable = new MemTable(this);
+    mTable = new MemTable(this, logMgr->usesAppendArray());
     mTable->setLogger(myLog);
     EP( mTable->load( ss,
                       memTableOnFileMeta.minSeq,
@@ -736,6 +736,11 @@ Status LogFile::purgeMemTable() {
                remaining_memtables );
 
     return Status();
+}
+
+/** Verify the array replaces the sequence skiplist in this pinned memtable. */
+bool LogFile::hasAppendArray() const {
+    return mTable && mTable->sequenceArray && !mTable->idxBySeq;
 }
 
 uint64_t LogFile::getMemTableSize() const {

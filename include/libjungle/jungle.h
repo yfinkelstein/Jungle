@@ -102,6 +102,15 @@ public:
                        const std::string& path,
                        const DBConfig& db_config);
 
+    /** Open or recover a single-writer serving DB with an append-only sequence array.
+     * The caller exclusively owns the path and releases the result with DB::close.
+     * Reject incompatible configs and non-monotone or oversized logs. Only single
+     * key writes and key readers are supported. WAL and table formats are unchanged. */
+    static Status openAppendArray(DB** out, const std::string& path, const DBConfig& config);
+
+    /** Inspect the pinned write log during quiescent startup. False if missing or generic. */
+    bool hasAppendArray() const;
+
     /**
      * Close a Jungle instance.
      * Note that the allocated memory pointed to by the given instance
@@ -710,7 +719,7 @@ public:
 private:
     /** Shared open implementation. Only the private serving experiment may request an array. */
     static Status openInternal(DB** out, const std::string& path, const DBConfig& config,
-                               bool append_array);
+                               bool append_array, bool fresh_only = false);
     DB();
     DB(DB* _parent, uint64_t last_flush, uint64_t checkpoint);
     ~DB();
