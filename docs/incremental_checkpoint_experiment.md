@@ -99,3 +99,59 @@ On the small two-store workload the four new table and four Bloom files
 totaled 729120 to 737312 logical bytes per candidate, including 524320
 Bloom bytes. These are file lengths, excluding manifests and logs, not
 device write measurements.
+
+## Bounded two-inventory follow-up
+
+The separate Linux static test `bounded_inventory_test` exercises one
+specific transition, H=2 to H=3. The fixed local redo deletes document p
+and index entry red/p. Each store has one affected partition and one
+inherited partition. This fixture uses a single serialized coordinator.
+It never opens a selected DB for writes and starts no background flush or
+compaction workers.
+
+* In each private candidate directory copy only DB metadata and the
+  primary table manifest. Hard-link files 0 and 1 and their Bloom files.
+  Use a read-only unregistered table manager to load the candidate,
+  skipping startup cleanup and partition adjustment. Freeze the affected
+  normal as compact source in this private manifest. Reject a partition
+  already containing a second run. Issue file 2 and check name availability
+  before creating it. Write the delete through checked TableFile::setBatch,
+  then attach it as the sole normal for that hash and store the manifest.
+* Initialize a fresh empty log with start sequence 4. At this revision
+  LogMgr::init sets flushed before synced. LogFile::setFlushedSeqNum
+  silently skips that assignment when sync is unset. The builder alone
+  left getLastFlushedSeqNum returning INVALID_SEQNUM. For this private
+  output verify synced=3, set flushed=3 and last flushed log=0, then store
+  the log manifest. Never infer coverage this way on a live or recovered DB.
+* Sync candidate files and directories. Reopen both stores, checking
+  actual table numbers and hashes, sequence floors, point lookups and
+  ordered key iteration. Pin old snapshots, compare the parent, sync NEXT,
+  rename over CURRENT and sync the parent directory. Verify that repeating
+  the completion fails. Check old snapshots after selection and a fresh
+  reopen of the new pair. Only then release old names. A further reopen
+  must still succeed. Hard links model retained file ownership. A real
+  shared file namespace would instead pin file numbers across retained
+  manifests, startup cleanup and snapshot lifetimes.
+* Inject the final Bloom sync failure independently in each store and
+  exit the child without close. In both cases H=2 must reopen. All eight
+  shared table and Bloom files are compared byte for byte to the original
+  and checked for inode equality before dropping the old directory.
+  The two new tables and Bloom files together occupied 368656 logical
+  bytes on this fixture. This excludes metadata and diagnostic logs.
+
+The static baseline uses test-only linker wrappers around fdb_open and
+open because the underlying file manager requests O_RDWR even for
+read-only handles. The fixture checks matching descriptors by inode in
+/proc/self/fd. A separate run linked the experimental ForestDB b577173
+shared library and defined USE_IMMUTABLE_FDB to request its immutable
+open explicitly. That library opens its own descriptors outside the
+executable's open wrapper. Linux syscall tracing confirmed read-only
+predecessor opens in that run.
+
+This is an offline proof of one bounded transition using Jungle's actual
+reader and manifest code. The fixture assumes trusted metadata, fixed
+paths and equal local floors, without same-position retries. It does not
+switch a running manager, test concurrent apply, compact a second run,
+or prove power-loss safety. Ordinary compaction must remain excluded
+until its source ownership, replacement publication and cleanup are
+coordinated with retained inventories.

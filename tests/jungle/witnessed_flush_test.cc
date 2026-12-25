@@ -92,6 +92,18 @@ extern "C" ssize_t pwrite(int fd, const void* data, size_t size, off_t offset) {
 extern "C" int fsync(int fd) {
     using Sync = int (*)(int);
     static auto sync_fd = reinterpret_cast<Sync>(dlsym(RTLD_NEXT, "fsync"));
+#ifdef BOUNDED_INVENTORY
+    /** Fault a single fresh table after its initial empty Bloom save. */
+    extern std::atomic<bool> fail_fresh;
+    if (fail_fresh) {
+        char path[4096];
+        if (strstr(path_of(fd, path), "table0000_00000002.bf")) {
+            ++faults;
+            errno = EIO;
+            return -1;
+        }
+    }
+#endif
     if (fail_index) {
         char path[4096];
         if (strstr(path_of(fd, path), "/lsi/table0000_") && strstr(path, ".bf") &&
@@ -536,6 +548,10 @@ static void delta_test() {
     run(delta_path(2), 2, 2, Mode::VerifyChain);
 }
 
+#ifdef BOUNDED_INVENTORY
+#include "bounded_inventory.h"
+#endif
+
 /** Exercise actual process loss after a partial checkpoint, then recover
  * independently from both old and new verified cuts to the same witness. */
 int main(int argc, char** argv) {
@@ -549,6 +565,12 @@ int main(int argc, char** argv) {
                            "5 p blue green\n6 c - red\n7 p green speculative\n");
         write_file("witness", "6");
         persist(".");
+#ifdef BOUNDED_INVENTORY
+        bounded_test();
+        fs::current_path(original);
+        fs::remove_all(root);
+        return 0;
+#endif
         if (argc == 2 && string(argv[1]) == "--delta") {
             delta_test();
             fs::current_path(original);
