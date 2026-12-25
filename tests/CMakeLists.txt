@@ -57,6 +57,8 @@ unit_test(NAME basic_op_test SOURCES ${TEST_DIR}/jungle/basic_op_test.cc)
 unit_test(NAME sync_and_flush_test SOURCES ${TEST_DIR}/jungle/sync_and_flush_test.cc)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     unit_test(NAME witnessed_flush_test SOURCES ${TEST_DIR}/jungle/witnessed_flush_test.cc TIMEOUT 180)
+    add_test(NAME delta_flush_test COMMAND witnessed_flush_test --delta)
+    set_tests_properties(delta_flush_test PROPERTIES TIMEOUT 180)
 endif()
 
 unit_test(NAME nearest_search_test SOURCES ${TEST_DIR}/jungle/nearest_search_test.cc)
