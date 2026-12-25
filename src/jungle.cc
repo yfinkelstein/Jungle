@@ -27,6 +27,8 @@ limitations under the License.
 #include <libjungle/jungle.h>
 
 #include <set>
+#include <cerrno>
+#include <sys/stat.h>
 
 namespace jungle {
 
@@ -54,6 +56,12 @@ Status DB::open(DB** ptr_out,
     if (!ptr_out || path.empty() || !db_config.isValid()) {
         return Status::INVALID_PARAMETERS;
     }
+
+    // An external-redo root cannot be opened with the ordinary log manager.
+    // Check before sharing an existing handle or provisioning any WAL files.
+    struct stat marker;
+    if (!::lstat((path + "/.jungle-resident").c_str(), &marker) || errno != ENOENT)
+        return Status::INVALID_CONFIG;
 
     Status s;
 
@@ -1088,7 +1096,7 @@ void DB::DBInternal::destroy() {
     }
 
     if (!kvsID) { // Only default DB.
-        if (!dbConfig.readOnly) {
+        if (!dbConfig.readOnly && !(logMgr && logMgr->isResident())) {
             mani->store(true);
         }
         DELETE(mani);

@@ -245,3 +245,90 @@ The disposable working manifest is never a restart target. This proof
 does not establish atomic multi-partition publication, reclamation of
 replaced runs, production WAL bypass, concurrent compaction, or replay
 of the foreground suffix after restart.
+
+## A registered DB with a resident foreground log
+
+The Linux `resident_adoption_test` runs `bounded_inventory_test --resident`.
+Only the test's checker factory assembles the handle. It creates an actual
+DB, initializes private tables with cleanup and compaction disabled,
+verifies both partition numbers, every expected value and local sequence,
+and binds a pathless LogMgr to the same parent, table manager and config.
+DBMgr registers the result and owns its ordinary close path. The DB uses
+normal point, prefix, snapshot and single-record write methods. There is
+no new public opener or automatic activation. This test relies on the
+immutable descriptor controls described above.
+
+### Disk safeguard
+
+The fixture exclusively creates each DB directory, `base/docs` and
+`next/docs`. Before writing or linking DB or table metadata it writes
+`.jungle-resident` directly inside that directory. The exact contents
+are the 16 ASCII bytes `external-redo-v1` followed by one LF byte. It
+syncs that file, the DB directory and its containing directory. A root
+under construction stays private until the normal candidate barriers and
+selector replace described above. The initial CURRENT is installed after
+the baseline is complete.
+
+Ordinary DB::open checks this reserved filename with lstat before
+registry lookup. An existing entry, even a malformed marker, or any error
+other than ENOENT fails closed. This adds one metadata probe per ordinary
+open on unmarked paths. The group opener rejects a registered individual
+DB and otherwise delegates to DB::open. Both entry points are tested with
+regular and log-only configurations before attachment, while registered
+and after close. The checker requires the exact marker payload. Neither
+its existence nor its contents authorize a cut. CURRENT selects the root,
+and the separate retained local redo and per-key oracle validate it.
+Older binaries, marker deletion, and concurrent directory replacement are
+outside this experiment. There is no migration protocol or cross-process
+writer exclusion.
+
+### Handoff and replay
+
+The fixed local redo witness contains five document effects. Before
+attaching, the factory checks the complete redo prefix and an independent
+test budget of at most three effects above the floor. This count provides
+no byte budget or production backpressure. For automatic sequence assignment
+the bound check reuses the already pinned tail under the writer mutex.
+External admission of a complete write set is still the caller's job.
+
+The H=2 base is built directly with TableMgr. The candidate writes the
+single H=3 change without creating a log section. Inspection reopens it
+through the same private factory. After the durable selector and live
+insertion, the test checks the selected position, manager identity,
+old floor, active tail, and exact physical effect in both the live log and
+adopted table. Only this handoff advances volatile coverage of the head
+through 3. Generic sync, in-place flush and purge-only calls fail. Sequence
+4 stays in the original memtable. Sequence 5 rotates to a second resident
+file. Sequence 6 is rejected. Closing discards dirty effects without
+flushing. A fresh process verifies both roots, then reads CURRENT and
+replays only effects 4 and 5 against H=3, checking values and sequences.
+This covers one store, one added run and a trusted local witness. No
+production Raft integration, general retirement protocol or power-loss
+claim follows.
+
+### File activity
+
+Run `tests/jungle/trace_resident_adoption.sh /path/to/bounded_inventory_test`
+from scratch space with Linux strace and Python 3. The script retains
+per-process descriptor traces and checks the ordinary WAL positive control.
+The following results used immutable ForestDB b577173. Counts span seed,
+staging, selection, dirty close, reopen and replay. Bytes sum successful
+write and kernel-copy results, including repeated offsets and backup files.
+Sync counts include successful file fsync and fdatasync operations.
+Directory barriers, external redo, witness and diagnostics are separate.
+
+| File class | Resident bytes | Resident syncs | Ordinary bytes | Ordinary syncs |
+|---|---:|---:|---:|---:|
+| Table data | 199628 | 11 | 199628 | 11 |
+| Bloom | 786480 | 11 | 786480 | 11 |
+| Table manifests | 640 | 10 | 720 | 10 |
+| DB manifests | 168 | 6 | 280 | 8 |
+| Mode markers | 34 | 4 | 0 | 0 |
+| Selector | 2 | 2 | 2 | 2 |
+| Serving segments | 0 | 0 | 287 | 8 |
+| Log manifests | 0 | 0 | 1785 | 28 |
+
+The resident trace also contained zero serving log path operations.
+This comparison checks I/O coverage. The ordinary control has a private
+working directory and no external suffix replay. Its byte difference
+cannot predict workload speed or device write amplification.

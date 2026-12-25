@@ -8,6 +8,65 @@
 #include <future>
 #include <sys/stat.h>
 
+/** Select the isolated no-WAL experiment in its own test process. */
+static bool resident_case = false;
+/** Derive the document oracle from the complete local redo witness. */
+static Image documents(unsigned h);
+
+/** Reserve a new private root before writing any DB or table metadata. */
+static void mark_resident(const fs::path& path) {
+    write_file(path / ".jungle-resident", "external-redo-v1\n");
+    persist(path);
+    const int parent = open(path.parent_path().c_str(), O_RDONLY | O_DIRECTORY);
+    require(parent >= 0 && !fsync(parent) && !close(parent), "sync mode parent");
+}
+
+/** Reject normal serving, Raft-style and grouped opens before and after
+ * a resident handle is registered. No directory-based mode autodetection. */
+static void reject_ordinary(const string& path) {
+    for (bool logs : {false, true}) {
+        jungle::DBConfig cfg;
+        cfg.logSectionOnly = logs;
+        DB* db = nullptr;
+        jungle::DBGroup* group = nullptr;
+        require(!DB::open(&db, path, cfg).ok() && !db, "ordinary open admitted");
+        require(!jungle::DBGroup::open(&group, path, cfg).ok() && !group, "group open admitted");
+    }
+}
+
+/** Bootstrap both frozen nonempty L0 files directly without a LogMgr. */
+static void seed_resident() {
+    const string path = "base/docs";
+    require(fs::create_directory(path), "fresh seed");
+    mark_resident(path);
+    reject_ordinary(path);
+    jungle::FileOpsPosix ops;
+    jungle::DBManifest meta(&ops);
+    check(meta.create(path, path + "/db_manifest"), "create seed manifest");
+    check(meta.store(true), "sync seed");
+    jungle::DBConfig cfg;
+    cfg.numL0Partitions = 2;
+    cfg.autoLogFlush = false;
+    cfg.directIoOpt.enabled = false;
+    cfg.bloomFilterBitsPerUnit = 10;
+    jungle::TableMgrOptions opts;
+    opts.path = path;
+    opts.dbConfig = &cfg;
+    opts.fOps = &ops;
+    jungle::TableMgr tables(nullptr);
+    tables.setLogger(jungle::DBMgr::get()->getLogger());
+    check(tables.init(opts), "create seed tables");
+    jungle::Record a, b;
+    a.kv = jungle::KV("p", "red");
+    a.seqNum = 1;
+    b.kv = jungle::KV("c", "teal");
+    b.seqNum = 2;
+    std::list<jungle::Record*> batch{&a, &b};
+    std::list<uint64_t> checkpoints;
+    check(tables.setBatch(batch, checkpoints), "seed partition data");
+    check(tables.storeManifest(), "store seed inventory");
+}
+
 /** Enabled only during the final write of an unpublished output. */
 std::atomic<bool> fail_fresh{false};
 /** The initial writer runs before the parent freezes any files. */
@@ -41,6 +100,7 @@ extern "C" int __wrap_open(const char* name, int flags, ...) {
         mode = va_arg(args, mode_t);
         va_end(args);
     }
+    if (resident_case && strstr(name, "log0000_")) _exit(98);
     if (!shared_file(name)) return __real_open(name, flags, mode);
     if (flags & (O_TRUNC | O_APPEND)) _exit(92);
     const int fd = __real_open(name, (flags & ~(O_ACCMODE | O_CREAT)) | O_RDONLY);
@@ -142,6 +202,7 @@ public:
 /** Share frozen data inodes and copy only the candidate's mutable metadata. */
 static void link_inventory(const fs::path& base, const fs::path& dst) {
     require(fs::create_directory(dst), "new store");
+    if (resident_case) mark_resident(dst);
     for (auto name : {"db_manifest", "db_manifest.bak", "table0000_manifest"})
         fs::copy_file(base / name, dst / name);
     for (auto n : {"table0000_00000000", "table0000_00000001"}) {
@@ -174,6 +235,7 @@ static void stage_store(const string& store, bool fail, std::list<jungle::Record
         Candidate manager;
         manager.stage(opt, batch, fail);
     }
+    if (resident_case) return;
     config.readOnly = false;
     jungle::LogMgrOptions logs;
     logs.path = dst.string();
@@ -393,6 +455,107 @@ namespace jungle::checker {
  * This binary never links the standalone checker tool. */
 class Checker {
 public:
+    /** Create a real registered DB only after validating all physical versions.
+     * Single coordinator, fresh paths, fixed two-partition test inventory.
+     * Failed initialization releases every partial owner before propagating. */
+    static DB* resident(const string& path, unsigned floor) {
+        std::ifstream marker(path + "/.jungle-resident");
+        string mode;
+        require(std::getline(marker, mode) && !marker.eof() && mode == "external-redo-v1" &&
+                marker.peek() == EOF, "wrong resident mode");
+        const auto limit = position("witness");
+        require((floor == 2 || floor == 3) && limit == 5, "wrong fixture receipt");
+        // Independent fixture budget on retained effects, not an admission witness.
+        require(limit - floor <= 3, "resident effect budget");
+        const auto retained = documents(limit);
+        require(retained.floor == limit, "incomplete retained replay");
+        const auto expected = documents(floor);
+        for (unsigned n = 0; n < floor; ++n) {
+            const auto name = TableFile::getTableFileName(path, 0, n);
+            require(fs::is_regular_file(name) && fs::is_regular_file(name + ".bf"),
+                    "missing covered table");
+        }
+        for (auto name : {"table0000_manifest", "db_manifest"})
+            require(fs::is_regular_file(fs::path(path) / name), "missing metadata");
+        DB* db = new DB();
+        auto* p = db->p;
+        auto& cfg = p->dbConfig;
+        cfg.readOnly = true;
+        try {
+            cfg.numL0Partitions = 2;
+            cfg.maxEntriesInLogFile = 2;
+            cfg.deferRotationManifestForExternalRedo = true;
+            cfg.directIoOpt.enabled = false;
+            cfg.autoLogFlush = false;
+            cfg.bloomFilterBitsPerUnit = 10;
+            cfg.useBloomFilterForGet = true;
+            p->adjustConfig();
+            p->path = path;
+            p->fOps = new FileOpsPosix();
+            p->mani = new DBManifest(p->fOps);
+            check(p->mani->load(path, path + "/db_manifest"), "load DB inventory");
+            TableMgrOptions opts;
+            opts.path = path;
+            opts.dbConfig = &cfg;
+            opts.fOps = p->fOps;
+            p->tableMgr = new TableMgr(db);
+            check(p->tableMgr->init(opts), "load frozen tables");
+            require(!p->tableMgr->isCompactionAllowed(), "maintenance allowed");
+            TableStats stats;
+            TableHierarchy hierarchy;
+            check(p->tableMgr->getStats(stats, &hierarchy), "verify receipt");
+            require(hierarchy.size() == 1 && hierarchy.at(0).size() == floor &&
+                    stats.numKvs == floor, "inventory coverage mismatch");
+            std::map<uint64_t, uint32_t> actual;
+            for (const auto& t : hierarchy.at(0)) actual.emplace(t.tableIdx, t.partitionIdx);
+            require(actual.at(0) == 0 && actual.at(1) == 1 &&
+                    (floor == 2 || actual.at(2) == 0), "misrouted receipt");
+            for (const auto& [key, version] : expected.keys) {
+                Record record;
+                Record::Holder guard(record);
+                record.kv.key = SizedBuf(key);
+                check(p->tableMgr->get(nullptr, record, false), "verify sealed key");
+                require(record.seqNum == version.second && record.kv.value.toString() == version.first,
+                        "wrong partition contents");
+            }
+            cfg.readOnly = false;
+            p->logMgr = new LogMgr(db);
+            check(p->logMgr->initResident(*p->tableMgr, floor, limit), "bind owner");
+            check(DBMgr::get()->assignNew(db), "register resident DB");
+            return db;
+        } catch (...) {
+            cfg.readOnly = true;
+            p->destroy();
+            delete db;
+            throw;
+        }
+    }
+
+    /** Retire just the single installed effect. Only a selected, verified
+     * matching table in this DB may cover the pinned head. The two sequence
+     * fields are volatile here. No file or recovery receipt is written. */
+    static void retireInstalled(DB* db) {
+        auto* logs = db->p->logMgr;
+        auto* tables = db->p->tableMgr;
+        std::lock_guard<std::recursive_mutex> guard(logs->writeMutex);
+        uint64_t floor = 0, high = 0;
+        require(logs->residentTables == tables && position("CURRENT") == 3 &&
+                logs->getLastFlushedSeqNum(floor).ok() && floor == 2 &&
+                logs->getMaxSeqNum(high).ok() && high == 4, "wrong handoff owner");
+        Record effect, covered;
+        Record::Holder h1(effect), h2(covered);
+        check(logs->getSN(3, effect), "sealed effect");
+        covered.kv.key.alloc(effect.kv.key);
+        check(tables->get(nullptr, covered, false), "adopted effect");
+        require(covered.seqNum == 3 && covered.kv.value == effect.kv.value &&
+                covered.type == effect.type, "different installed effect");
+        LogFileInfoGuard head(logs->mani->getLogFileInfoP(0));
+        require(!head.empty() && head.file()->getMaxSeqNum() == high,
+                "expected one live segment");
+        check(head.file()->setSyncedSeqNum(3), "advance volatile coverage");
+        check(head.file()->setFlushedSeqNum(3), "retire installed effect");
+    }
+
     /** Serve with a single foreground writer and no maintenance competitors. */
     static void freezeRouting(DB* db) {
         db->p->tableMgr->disallowCompaction();
@@ -649,11 +812,14 @@ static void publish_live(DB* db, std::unique_ptr<jungle::TableFile> output) {
             "stale or modified snapshot directory");
     release.set_value();
     check(reader.get(), "finish prefix");
-    // The foreground WAL is a control. Retire its prefix only after the
+    // The ordinary foreground WAL is a control. Retire only after the
     // selected output is both durable and reachable from ordinary reads.
     jungle::FlushOptions retire;
     retire.purgeOnly = true;
-    check(db->flushLogs(retire, 3), "retire covered prefix");
+    if (resident_case) {
+        require(!db->flushLogs(retire, 3).ok(), "generic purge accepted");
+        Checker::retireInstalled(db);
+    } else check(db->flushLogs(retire, 3), "retire covered prefix");
     uint64_t floor = 0;
     check(db->getLastFlushedSeqNum(floor), "retired floor");
     require(floor == 3, "advanced into active tail");
@@ -666,20 +832,27 @@ static void publish_live(DB* db, std::unique_ptr<jungle::TableFile> output) {
  * The selected root is the only recovery target. The live path is scratch. */
 static void adopt_live() {
     using jungle::checker::Checker;
-    require(fs::create_directory("live") && fs::create_directory("next"), "new directories");
-    link_inventory("base/docs", "live/docs");
-    // Only the empty baseline segment and log metadata are private to this
-    // writer. Existing table and Bloom data are protected by the open guards.
-    for (auto name : {"log0000_manifest", "log0000_manifest.bak", "log0000_00000000"})
-        fs::copy_file(fs::path("base/docs") / name, fs::path("live/docs") / name);
-    jungle::DBConfig cfg;
-    cfg.numL0Partitions = 2;
-    cfg.autoLogFlush = false;
-    cfg.directIoOpt.enabled = false;
-    cfg.bloomFilterBitsPerUnit = 10;
-    cfg.useBloomFilterForGet = true;
+    require(fs::create_directory("next"), "candidate directory");
     DB* db = nullptr;
-    check(DB::open(&db, "live/docs", cfg), "open live writer");
+    if (resident_case) {
+        require(position("CURRENT") == 2, "wrong resident parent");
+        db = Checker::resident("base/docs", 2);
+        reject_ordinary("base/docs");
+    } else {
+        require(fs::create_directory("live"), "new directories");
+        link_inventory("base/docs", "live/docs");
+        // Only the empty baseline segment and log metadata are private to this
+        // writer. Existing table and Bloom data are protected by the open guards.
+        for (auto name : {"log0000_manifest", "log0000_manifest.bak", "log0000_00000000"})
+            fs::copy_file(fs::path("base/docs") / name, fs::path("live/docs") / name);
+        jungle::DBConfig cfg;
+        cfg.numL0Partitions = 2;
+        cfg.autoLogFlush = false;
+        cfg.directIoOpt.enabled = false;
+        cfg.bloomFilterBitsPerUnit = 10;
+        cfg.useBloomFilterForGet = true;
+        check(DB::open(&db, "live/docs", cfg), "open live writer");
+    }
     Checker::freezeRouting(db);
     {
         Cut old(db);
@@ -692,14 +865,20 @@ static void adopt_live() {
         require(batch.size() == 1 && jungle::get_murmur_hash(batch.front()->kv.key, 2) == 0,
                 "unexpected touched partition");
         const auto key = batch.front()->kv.key.toString();
-        stage_store("docs", false, std::move(batch), "live");
+        stage_store("docs", false, std::move(batch), resident_case ? "base" : "live");
         check(db->set(jungle::KV("c", "later")), "advance foreground");
-        check(db->sync(true), "sync control WAL");
+        if (resident_case) {
+            require(!db->sync(true).ok(), "sync accepted");
+            jungle::FlushOptions direct;
+            direct.beyondLastSync = true;
+            require(!db->flushLogs(direct, 4).ok(), "in-place resident flush accepted");
+        }
+        else check(db->sync(true), "sync control WAL");
         persist("next");
         const int fd = open(".", O_RDONLY | O_DIRECTORY);
         require(fd >= 0 && !fsync(fd) && !close(fd), "sync staged root");
         selected_reader = true;
-        DB* candidate = open_store("next/docs", true);
+        DB* candidate = resident_case ? Checker::resident("next/docs", 3) : open_store("next/docs", true);
         verify_points({candidate}, documents(3));
         uint64_t coverage = 0;
         check(candidate->getLastFlushedSeqNum(coverage), "candidate flush floor");
@@ -722,6 +901,13 @@ static void adopt_live() {
         require(high == 5, "lost active sequence");
         verify_points({db}, documents(5));
         verify_points({sealed.view}, documents(3));
+        if (resident_case) {
+            require(db->set(jungle::KV("bad", "six")) == Status::INVALID_SEQNUM, "exceeded witness");
+            jungle::DBStats stats;
+            check(db->getStats(stats), "resident rotation stats");
+            require(stats.maxLogIndex == 1, "resident rotation not exercised");
+            require(!headers && !markers && !other_bytes, "resident segment activity");
+        }
         fprintf(stderr, "adopted H3, retained seq 4, continued through 5, control WAL bytes %zu\n",
                 other_bytes.load());
     }
@@ -732,6 +918,7 @@ static void adopt_live() {
  * both immutable cuts without relying on the foreground WAL. */
 static void live_phase(Phase phase) {
     if (phase == Phase::Seed) {
+        if (resident_case) return seed_resident();
         DB* db = open_store("base/docs");
         Image docs, unused;
         replay(0, 2, db, nullptr, docs, unused);
@@ -742,7 +929,9 @@ static void live_phase(Phase phase) {
     } else {
         require(position("CURRENT") == 3, "incorrect durable selector");
         for (auto h : {2u, 3u}) {
-            DB* db = open_store(h == 2 ? "base/docs" : "next/docs", true);
+            const string path = h == 2 ? "base/docs" : "next/docs";
+            if (resident_case) reject_ordinary(path);
+            DB* db = resident_case ? jungle::checker::Checker::resident(path, h) : open_store(path, true);
             verify_points({db}, documents(h));
             uint64_t seq = 0;
             check(db->getMaxSeqNum(seq), "reopened maximum");
@@ -753,13 +942,22 @@ static void live_phase(Phase phase) {
             jungle::Record::Holder hold(missing);
             require(db->getRecordByKey("z", missing) == Status::KEY_NOT_FOUND,
                     "unsealed post-adoption effect persisted");
+            if (resident_case && h == position("CURRENT")) {
+                Image d, unused;
+                replay(h, position("witness"), db, nullptr, d, unused);
+                verify_points({db}, documents(5));
+                check(db->getMaxSeqNum(seq), "replayed maximum");
+                require(seq == 5, "missing external suffix");
+                fprintf(stderr, "resident replay H3 to H5 verified\n");
+            }
             check(DB::close(db), "close recovery root");
+            if (resident_case) reject_ordinary(path);
         }
     }
 }
 
 /** One touched hash with an existing key and one unaffected partition.
- * The foreground suffix has an explicit local witness but is not recovered. */
+ * Only the resident variant replays the foreground suffix on restart. */
 static void live_test() {
     string key = "s";
     while (jungle::get_murmur_hash(jungle::SizedBuf(key), 2)) {

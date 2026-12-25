@@ -69,7 +69,9 @@ std::string LogMgr::getManifestFilename() const {
 Status LogMgr::initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through) {
     if (mani) return Status::ALREADY_INITIALIZED;
     const DBConfig* cfg = tables.getDbConfig();
-    if (parentDb || tables.getParentDb() || !cfg || !cfg->deferRegularRotation() ||
+    if (tables.getParentDb() != parentDb || !cfg || !cfg->deferRegularRotation() ||
+        (parentDb && (parentDb->p->tableMgr != &tables || parentDb->p->logMgr != this ||
+                      &parentDb->p->dbConfig != cfg)) ||
         cfg->readOnly || cfg->allowOverwriteSeqNum || cfg->autoLogFlush ||
         cfg->directIoOpt.enabled || !cfg->customManifestPath.empty() ||
         !valid_number(redo_through) || floor >= redo_through) {
@@ -709,10 +711,6 @@ Status LogMgr::setSN(const Record& rec) {
 
     if (isResident()) {
         if (!initialized || valid_number(rec.seqNum)) return Status::WRITE_VIOLATION;
-        uint64_t high = 0;
-        s = getMaxSeqNum(high);
-        if (!s && s != Status::LOG_NOT_EXIST) return s;
-        if (high >= residentLimit) return Status::INVALID_SEQNUM;
     }
 
     // Get latest log file.
@@ -738,6 +736,11 @@ Status LogMgr::setSN(const Record& rec) {
 
     } while (!lf_info || lf_info->isRemoved());
     LogFileInfoGuard g_li(lf_info);
+    if (isResident()) {
+        // Reuse the pinned tail under writeMutex before any rotation.
+        const auto high = g_li->file->getMaxSeqNum();
+        if (valid_number(high) && high >= residentLimit) return Status::INVALID_SEQNUM;
+    }
 
     // If 1) this file is not writable, AND
     //    2) 1) overwrite is not allowed, OR
@@ -1514,7 +1517,7 @@ Status LogMgr::flush(const FlushOptions& options,
     if (isResident()) {
         // Only a quiesced, complete local cut may retire resident ranges.
         uint64_t high = 0;
-        if (!initialized || table_mgr != residentTables || !options.beyondLastSync ||
+        if (parentDb || !initialized || table_mgr != residentTables || !options.beyondLastSync ||
             options.purgeOnly || options.numFilesLimit || !getMaxSeqNum(high) ||
             high != seq_num || high > residentLimit) return Status::INVALID_PARAMETERS;
     }

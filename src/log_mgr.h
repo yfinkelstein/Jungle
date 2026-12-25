@@ -151,7 +151,7 @@ public:
      */
     Status initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through);
 
-    /** True only for the standalone, externally replayable memtable owner. */
+    /** True for a pathless owner with externally retained redo. */
     bool isResident() const { return residentTables != nullptr; }
 
     void logMgrSettings();
@@ -412,7 +412,7 @@ protected:
     DB* parentDb;
 
     std::atomic<bool> initialized;
-    /** Non-owning binding to the private staging tables, never a DB handle. */
+    /** Non-owning binding to the verified tables of the same owner. */
     TableMgr* residentTables = nullptr;
     /** Inclusive local effect bound vouched for by the external redo owner. */
     uint64_t residentLimit = 0;
