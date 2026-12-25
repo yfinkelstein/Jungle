@@ -1,9 +1,11 @@
 #pragma once
 // Linux-only fixture included in the isolated static test binary.
+#include "db_internal.h"
 #include "fileops_posix.h"
 #include "log_mgr.h"
 #include "mutable_table_mgr.h"
 #include <cstdarg>
+#include <future>
 #include <sys/stat.h>
 
 /** Enabled only during the final write of an unpublished output. */
@@ -18,7 +20,8 @@ static std::atomic<unsigned> protected_opens{0};
 /** Recognize the two immutable L0 files and their Bloom sidecars. */
 static bool shared_file(const char* name) {
     const char* file = strrchr(name, '/');
-    return frozen && file && (!strcmp(file, "/table0000_00000000") ||
+    if (!frozen || !file || strstr(name, "active/")) return false;
+    return (!strcmp(file, "/table0000_00000000") ||
                              !strcmp(file, "/table0000_00000001") ||
                              !strcmp(file, "/table0000_00000000.bf") ||
                              !strcmp(file, "/table0000_00000001.bf") ||
@@ -82,16 +85,15 @@ public:
     /** A standalone manager has no parent DB and owns its loaded manifest. */
     Candidate() : MutableTableMgr(nullptr) {}
 
-    /** Stage one witnessed delete, rejecting any partition already carrying
+    /** Stage a borrowed physical batch, rejecting any partition already carrying
      * a frozen source. Only the newly allocated table receives a write. */
-    void stage(const jungle::TableMgrOptions& opt, const string& key, bool fail) {
+    void stage(const jungle::TableMgrOptions& opt, std::list<jungle::Record*>& batch, bool fail) {
         check(init(opt), "load private inventory");
         require(!isCompactionAllowed() && getNumL0Partitions() == 2, "unsafe stage");
-        jungle::Record rec;
-        rec.kv.key = jungle::SizedBuf(key);
-        rec.type = jungle::Record::DELETION;
-        rec.seqNum = 3;
-        const auto hash = getKeyHash(rec.kv.key) % 2;
+        require(!batch.empty(), "empty partition");
+        const auto hash = getKeyHash(batch.front()->kv.key) % 2;
+        for (auto* rec : batch)
+            require(getKeyHash(rec->kv.key) % 2 == hash, "multiple changed partitions");
         std::list<jungle::TableInfo*> old;
         check(mani->getL0Tables(hash, old), "get inherited partition");
         const bool eligible = old.size() == 1 && old.front()->isNormal();
@@ -106,7 +108,6 @@ public:
         jungle::TableFileOptions options;
         options.bloomFilterSize = 1024 * 1024;
         check(output->create(0, number, file, opt.fOps, options), "fresh table");
-        std::list<jungle::Record*> batch{&rec};
         std::list<uint64_t> checkpoints;
         fail_fresh = fail;
         const auto result = output->setBatch(batch, checkpoints, {}, {}, hash);
@@ -129,10 +130,10 @@ public:
 
     /** Initial startSeqnum sets sync after flush, leaving flush unset.
      * Record coverage only on this freshly built, unpublished log. */
-    void cover() {
+    void cover(uint64_t floor) {
         jungle::LogFileInfoGuard entry(mani->getLogFileInfoP(0));
-        require(!entry.empty() && entry.file()->getSyncedSeqNum() == 3, "unseeded floor");
-        check(entry.file()->setFlushedSeqNum(3), "set candidate floor");
+        require(!entry.empty() && entry.file()->getSyncedSeqNum() == floor, "unseeded floor");
+        check(entry.file()->setFlushedSeqNum(floor), "set candidate floor");
         mani->setLastFlushedLog(0);
         check(mani->store(true), "store candidate floor");
     }
@@ -140,7 +141,9 @@ public:
 
 /** Copy private metadata, share only sealed table and Bloom inodes. Seed
  * the empty log from the same local floor as Jungle's offline builder. */
-static void stage_store(const string& store, bool fail) {
+static void stage_store(const string& store, bool fail, std::list<jungle::Record*> batch) {
+    require(!batch.empty(), "missing sealed effects");
+    const auto floor = batch.back()->seqNum;
     const fs::path base = fs::path("base") / store;
     const fs::path dst = fs::path("next") / store;
     require(fs::create_directory(dst), "new store");
@@ -165,18 +168,18 @@ static void stage_store(const string& store, bool fail) {
     opt.dbConfig = &config;
     {
         Candidate manager;
-        manager.stage(opt, store == "docs" ? "p" : "red/p", fail);
+        manager.stage(opt, batch, fail);
     }
     config.readOnly = false;
     jungle::LogMgrOptions logs;
     logs.path = dst.string();
     logs.fOps = &ops;
     logs.dbConfig = &config;
-    logs.startSeqnum = 4;
+    logs.startSeqnum = floor + 1;
     CandidateLog log;
     check(log.init(logs), "seed log");
     check(log.sync(), "sync floor");
-    log.cover();
+    log.cover(floor);
     check(log.close(), "close floor");
 }
 
@@ -264,16 +267,25 @@ static void switch_inventory() {
 }
 
 /** Each phase runs in a process with a new ForestDB handle cache. */
-enum class Phase { FailDocs, FailIndex, Build, Recover, Select };
+enum class Phase { FailDocs, FailIndex, Build, Recover, Select, Overlap, CheckOverlap };
+
+/** Stage a snapshot while the only foreground writer applies a later set. */
+static void overlap_apply();
+/** Verify the sealed candidate in a process with a fresh cache. */
+static void check_overlap();
 
 /** Run a serialized phase with both maintenance worker pools disabled. */
 static void inventory_child(Phase phase) {
     protected_opens = 0;
-    selected_reader = phase == Phase::Select || phase == Phase::Recover;
+    selected_reader = phase == Phase::Select || phase == Phase::Recover || phase == Phase::CheckOverlap;
     jungle::GlobalConfig global;
     global.numCompactorThreads = global.numFlusherThreads = 0;
     check(jungle::init(global), "init inventory");
-    if (phase == Phase::Recover) {
+    if (phase == Phase::Overlap) {
+        overlap_apply();
+    } else if (phase == Phase::CheckOverlap) {
+        check_overlap();
+    } else if (phase == Phase::Recover) {
         const auto h = position("CURRENT");
         require(h == 2 || h == 3, "unexpected selector");
         for (bool i : {false, true}) check(DB::close(inspect_store(i, h == 3)), "close recovery");
@@ -281,8 +293,13 @@ static void inventory_child(Phase phase) {
         switch_inventory();
     } else {
         require(fs::create_directory("next"), "duplicate stage");
-        stage_store("docs", phase == Phase::FailDocs);
-        stage_store("lsi", phase == Phase::FailIndex);
+        jungle::Record rec;
+        rec.type = jungle::Record::DELETION;
+        rec.seqNum = 3;
+        rec.kv.key = jungle::SizedBuf("p");
+        stage_store("docs", phase == Phase::FailDocs, {&rec});
+        rec.kv.key = jungle::SizedBuf("red/p");
+        stage_store("lsi", phase == Phase::FailIndex, {&rec});
     }
     check(jungle::shutdown(), "shutdown inventory");
     require(protected_opens >= 4, "missing descriptor guards");
@@ -360,4 +377,169 @@ static void bounded_test() {
         require(fs::equivalent("base" / entry.first, "next" / entry.first), "replaced source");
     fs::remove_all("base");
     inventory_phase(Phase::Recover);
+}
+
+namespace jungle::checker {
+/** Test-only access to snapshot pins using the existing checker friendship.
+ * This binary never links the standalone checker tool. */
+class Checker {
+public:
+    /** Borrow (parent, bound] from the pinned files without copying payloads.
+     * The caller keeps the snapshot open through setBatch. No overwrite,
+     * purge, automatic flush, or concurrent unpin is allowed in this test. */
+    static std::list<Record*> borrow(DB* view, uint64_t parent, uint64_t bound) {
+        require(view->sn && view->sn->chkNum == bound && view->sn->logList,
+                "snapshot bound mismatch");
+        std::list<Record*> batch;
+        for (auto* info : *view->sn->logList) {
+            if (info->file->getMaxSeqNum() <= parent) continue;
+            check(info->file->getLogsToFlush(bound, batch, true), "gather pinned file");
+        }
+        while (!batch.empty() && batch.front()->seqNum <= parent) batch.pop_front();
+        auto seq = parent;
+        for (auto* rec : batch)
+            require(rec->seqNum == ++seq && !rec->isCmd(), "hole in physical batch");
+        require(seq == bound, "incomplete physical batch");
+        return batch;
+    }
+};
+}
+
+/** Own a snapshot until the staging worker finishes. The single foreground
+ * writer captures both handles between logical write sets. */
+struct Cut {
+    /** The DB owns the pinned log files behind this snapshot handle. */
+    DB* view = nullptr;
+    /** Store-local high water mark sampled before foreground apply resumes. */
+    uint64_t bound = 0;
+
+    /** Capture without copying any record payload. Fail on either API error. */
+    explicit Cut(DB* live) {
+        check(live->getMaxSeqNum(bound), "capture local bound");
+        check(live->openSnapshot(&view), "capture log pins");
+    }
+    /** Pins have one owner for the lifetime of the staging job. */
+    Cut(const Cut&) = delete;
+    /** No reassignment while a worker may hold borrowed pointers. */
+    Cut& operator=(const Cut&) = delete;
+    /** Drop the snapshot only after every worker has joined. */
+    ~Cut() {
+        if (!DB::close(view).ok()) _exit(97);
+    }
+};
+
+/** Verify a complete logical view, including old and new index tombstones. */
+static void check_pair(DB* docs, DB* lsi, unsigned h) {
+    Image d, i;
+    replay(0, h, nullptr, nullptr, d, i);
+    verify_points({docs}, d);
+    verify_points({lsi}, i);
+}
+
+/** Drive real foreground memtables independently of the read-only base.
+ * Park after writing docs while holding the sealed index pointers. */
+static void overlap_apply() {
+    require(fs::create_directory("active") && fs::create_directory("next"), "new overlap dirs");
+    auto* docs = open_store("active/docs");
+    auto* lsi = open_store("active/lsi");
+    Image d, i;
+    require(position("witness") >= 4 && position("CURRENT") == 2, "unwitnessed apply");
+    replay(0, 3, docs, lsi, d, i);
+    {
+        Cut doc(docs), index(lsi);
+        require(doc.bound == 3 && index.bound == 4, "wrong sealed bounds");
+        std::promise<void> parked, resume;
+        auto started = parked.get_future();
+        auto proceed = resume.get_future();
+        /** Borrow index pointers before H=4 and verify their identity after rotation.
+         * Timeouts turn worker or writer failures into test failures. */
+        auto worker = std::async(std::launch::async, [&] {
+            stage_store("docs", false, jungle::checker::Checker::borrow(doc.view, 2, doc.bound));
+            auto batch = jungle::checker::Checker::borrow(index.view, 2, index.bound);
+            parked.set_value();
+            require(proceed.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
+                    "foreground writer did not resume staging");
+            proceed.get();
+            require(batch == jungle::checker::Checker::borrow(index.view, 2, index.bound),
+                    "pinned index record pointers changed");
+            stage_store("lsi", false, std::move(batch));
+        });
+        require(started.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
+                "document stage did not park");
+        started.get();
+        Image later_docs, later_index;
+        replay(3, 4, docs, lsi, later_docs, later_index);
+        uint64_t doc_tail = 0, index_tail = 0;
+        check(docs->getMaxSeqNum(doc_tail), "latest doc bound");
+        check(lsi->getMaxSeqNum(index_tail), "latest index bound");
+        require(doc_tail == 4 && index_tail == 6, "incomplete foreground set");
+        check_pair(doc.view, index.view, 3);
+        check_pair(docs, lsi, 4);
+        jungle::Record beyond;
+        jungle::Record::Holder holder(beyond);
+        require(doc.view->getRecord(4, beyond) == Status::KEY_NOT_FOUND &&
+                index.view->getRecord(5, beyond) == Status::KEY_NOT_FOUND,
+                "snapshot crossed seal");
+        require(position("CURRENT") == 2 && !fs::exists("next/lsi"), "early publication");
+        resume.set_value();
+        worker.get();
+        check_pair(doc.view, index.view, 3);
+        check_pair(docs, lsi, 4);
+        require(!other_bytes && protected_opens >= 4, "payload write or missing source guards");
+        fprintf(stderr, "parked H3 docs=3 index=4, applied H4 docs=4 index=6, payload bytes=%zu\n",
+                other_bytes.load());
+    }
+    // The independent foreground tail is disposable. Normal close would
+    // synchronize it and would obscure what the sealed table job wrote.
+    _exit(0);
+}
+
+/** Verify routing, floors and absence of the later rewrite in both stores. */
+static void check_overlap() {
+    auto* docs = open_store("next/docs", true);
+    auto* lsi = open_store("next/lsi", true);
+    check_pair(docs, lsi, 3);
+    for (auto* db : {docs, lsi}) {
+        const uint64_t bound = db == docs ? 3 : 4;
+        uint64_t seq = 0;
+        check(db->getMaxSeqNum(seq), "candidate maximum");
+        require(seq == bound, "candidate includes later effects");
+        check(db->getLastFlushedSeqNum(seq), "candidate coverage");
+        require(seq == bound, "wrong coverage");
+        jungle::DBStats stats;
+        jungle::DBStatsOptions opts;
+        opts.getTableHierarchy = true;
+        check(db->getStats(stats, opts), "candidate routing");
+        require(stats.tableHierarchy.at(0).size() == 3 && stats.numKvs == bound,
+                "unexpected physical effects");
+        check(DB::close(db), "close sealed reader");
+    }
+}
+
+/** Update p and then reverse the update, so both the document and every
+ * affected index key disagree between the captured cut and the latest view. */
+static void overlap_test() {
+    string value = "blue";
+    while (jungle::get_murmur_hash(jungle::SizedBuf(value + "/p"), 2) != 1) {
+        require(value.size() < 32, "cannot find same-partition index update");
+        value += "x";
+    }
+    write_file("redo", "1 p - red\n2 c - teal\n3 p red " + value + "\n4 p " + value + " red\n");
+    write_file("witness", "4");
+    persist(".");
+    require(fs::create_directory("base"), "base dir");
+    run("base", 0, 2, Mode::Build);
+    write_file("CURRENT", "2");
+    persist(".");
+    frozen = true;
+    const auto oracle = predecessor_bytes();
+    inventory_phase(Phase::Overlap);
+    persist("next");
+    const int fd = open(".", O_RDONLY | O_DIRECTORY);
+    require(fd >= 0 && !fsync(fd) && !close(fd), "sync overlap directory");
+    inventory_phase(Phase::Recover);
+    inventory_phase(Phase::CheckOverlap);
+    require(select_inventory() && position("CURRENT") == 3, "select sealed pair");
+    inventory_phase(Phase::CheckOverlap);
+    require(predecessor_bytes() == oracle, "modified predecessor");
 }

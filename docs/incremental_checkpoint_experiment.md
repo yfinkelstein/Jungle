@@ -155,3 +155,39 @@ switch a running manager, test concurrent apply, compact a second run,
 or prove power-loss safety. Ordinary compaction must remain excluded
 until its source ownership, replacement publication and cleanup are
 coordinated with retained inventories.
+
+## Foreground apply during staging
+
+The Linux `overlap_apply_test` runs the bounded fixture with `--overlap`.
+The immutable baseline covers H=2. A separate ordinary Jungle pair holds
+the active memtables, populated from the same redo through H=3. The sole
+foreground writer updates p and changes its index entry. Between complete
+write sets it captures document and index snapshots at local sequences
+3 and 4. The live maximum must be sampled during that pause because
+`DB::getMaxSeqNum` delegates to the live log manager even on a snapshot.
+
+The test binary uses the checker friendship to access the snapshot's
+pinned log files. The worker checks the snapshot bounds and gathers a
+contiguous suffix above each store's H=2 floor via `getLogsToFlush`. The
+list contains borrowed record pointers. A snapshot remains open until
+the worker joins. The fixture forbids overwrite, purge, automatic flush,
+and compaction during this interval.
+
+After staging the new document table, the worker holds both index record
+pointers and waits. The foreground writer reverses the update at H=4.
+Document sequence 4 appends to the current segment and index sequences
+5 and 6 rotate to the next segment. Point reads check the captured and
+latest versions, including opposing tombstones. Sequence lookups beyond
+the captured bounds must miss. On resumption the worker gathers the same
+pinned index interval again, checks pointer identity, and writes the
+original borrowed records into the new index table. The candidate has
+one fresh L0 per store. Both views are checked again after join.
+
+The process releases the snapshot pins and exits without closing the
+disposable foreground pair. The segment trace therefore covers apply
+and staging only. The parent persists the private outputs, reopens the
+old selection and verifies the candidate's keys, versions, physical
+counts, inventory size and floors in a fresh process. It selects H=3 and
+repeats those checks. This demonstrates progress across a parked job.
+It does not exercise simultaneous storage calls, live inventory adoption,
+durable foreground recovery, or production Raft replay.

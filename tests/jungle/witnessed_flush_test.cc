@@ -566,7 +566,8 @@ int main(int argc, char** argv) {
         write_file("witness", "6");
         persist(".");
 #ifdef BOUNDED_INVENTORY
-        bounded_test();
+        if (argc == 2 && string(argv[1]) == "--overlap") overlap_test();
+        else bounded_test();
         fs::current_path(original);
         fs::remove_all(root);
         return 0;
