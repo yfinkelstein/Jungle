@@ -80,6 +80,9 @@ public:
      * If not given, sequence number starts from 1.
      */
     uint64_t startSeqnum;
+
+    /** Fresh serving experiment only. Never derived from durability or WAL settings. */
+    bool appendArray = false;
 };
 
 // Semaphore that allows only one operation at a time.
@@ -262,6 +265,15 @@ public:
     Status syncSeqnum(TableMgr* t_mgr);
 
     void execBackPressure(uint64_t elapsed_us);
+
+    /** Create an isolated, previously absent serving store for the sequence-array experiment.
+     * The caller owns the path exclusively, closes with DB::close and reopens with DB::open. */
+    static Status openFreshArray(DB** out, const std::string& path, const DBConfig& config) {
+        return DB::openInternal(out, path, config, true);
+    }
+
+    /** True only for the lifetime of a fresh experimental handle and its snapshots. */
+    bool usesAppendArray() const { return opt.appendArray; }
 
     inline const DBConfig* getDbConfig() const { return opt.dbConfig; }
 

@@ -86,6 +86,7 @@ Status MemTable::Iterator::initSN(const MemTable* m_table,
                                   const uint64_t max_seq,
                                   bool is_log_store_snapshot)
 {
+    if (!m_table->idxBySeq) return Status::SEQINDEX_UNAVAILABLE;
     mTable = m_table;
     type = BY_SEQ;
 

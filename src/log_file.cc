@@ -154,7 +154,7 @@ Status LogFile::create(const std::string& _filename,
     integrity = IntegrityTypes::VALID;
 
     // Create a memtable
-    mTable = new MemTable(this);
+    mTable = new MemTable(this, logMgr->usesAppendArray());
     mTable->setLogger(myLog);
     EP( mTable->init(start_seq_num) );
 
@@ -926,7 +926,8 @@ Status LogFile::updateMaxSeqNum(uint64_t seq_num) {
 
 uint64_t LogFile::getMaxSeqNum() const {
     if (mTable) {
-        return mTable->maxSeqNum.load(MOR);
+        // Pair with publication after the key, Bloom and immutable array slot are ready.
+        return mTable->maxSeqNum.load(std::memory_order_acquire);
     } else {
         return memTableOnFileMeta.maxSeq;
     }

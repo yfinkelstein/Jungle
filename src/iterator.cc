@@ -114,7 +114,7 @@ Status Iterator::initSN(DB* db,
     Status s;
     EP( db->p->checkHandleValidity() );
 
-    if (!db->p->dbConfig.useSequenceIndex) {
+    if (!db->p->dbConfig.useSequenceIndex || db->p->logMgr->usesAppendArray()) {
         return Status::SEQINDEX_UNAVAILABLE;
     }
 

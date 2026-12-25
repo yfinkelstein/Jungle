@@ -30,6 +30,7 @@ limitations under the License.
 
 #include <atomic>
 #include <list>
+#include <memory>
 #include <mutex>
 
 namespace jungle {
@@ -230,7 +231,113 @@ FlagType identify_type(uint64_t flags) {
     return FlagType::UNKNOWN;
 }
 
-MemTable::MemTable(const LogFile* log_file)
+/** Single-writer ownership for regular, fresh serving stores. The directory
+ * never moves. A reader holding a log pin may use all slots below its acquired
+ * count until the pin is released, including during subsequent chunk growth. */
+struct MemTable::SequenceArray {
+    /** Allocate at most 2 KiB of pointers at a time on a 64-bit host. */
+    static constexpr size_t width = 256;
+    /** Maximum number of individual mutations before LogMgr must rotate. */
+    const size_t limit;
+    /** Fixed directory of lazy chunks. Only the serialized writer populates slots. */
+    std::vector<std::unique_ptr<Record*[]>> chunks;
+    /** Release-published length of the initialized immutable prefix. */
+    std::atomic<size_t> count{0};
+
+    /** The fresh-store factory bounds capacity before construction. */
+    explicit SequenceArray(size_t capacity)
+        : limit(capacity), chunks((capacity + width - 1) / width) {}
+
+    /** No log or snapshot pins remain when the owning memtable is destroyed. */
+    ~SequenceArray() {
+        for (size_t i = 0, end = count.load(); i < end; ++i) {
+            Record* rec = at(i);
+            rec->free();
+            delete rec;
+        }
+    }
+
+    /** Borrow an immutable slot within a previously acquired prefix. */
+    Record* at(size_t i) const { return chunks[i / width][i % width]; }
+
+    /** Reserve before assigning a sequence so allocation failure leaves no gap. */
+    Status reserve() {
+        const size_t i = count.load(std::memory_order_relaxed);
+        if (i >= limit) return Status::OUT_OF_RANGE;
+        auto& chunk = chunks[i / width];
+        if (!chunk) chunk.reset(new (std::nothrow) Record*[std::min(width, limit - i)]);
+        return chunk ? Status::OK : Status::ALLOCATION_FAILURE;
+    }
+
+    /** Transfer ownership after key and Bloom updates, before advancing maxSeqNum. */
+    void publish(Record* rec) {
+        const size_t i = count.load(std::memory_order_relaxed);
+        chunks[i / width][i % width] = rec;
+        count.store(i + 1, std::memory_order_release);
+    }
+};
+
+/** Iterate an acquired array prefix or hold the ordinary skiplist cursor.
+ * Both paths rely on the caller retaining the log throughout the traversal. */
+struct MemTable::SequenceScan {
+    /** Generic sequence index, null in the serving experiment. */
+    skiplist_raw* index;
+    /** Current pinned skiplist node, released even on serialization errors. */
+    skiplist_node* node = nullptr;
+    /** Borrowed immutable slots in the alternative representation. */
+    const SequenceArray* array;
+    /** Next array position to read. */
+    size_t pos = 0;
+    /** Fixed prefix boundary independent of concurrent appends. */
+    size_t end = 0;
+
+    /** Seek using stored sequence numbers, including sparse explicit sequences. */
+    SequenceScan(const MemTable& table, uint64_t first)
+        : index(table.idxBySeq), array(table.sequenceArray) {
+        if (index) {
+            Record rec;
+            rec.seqNum = first;
+            RecNodeSeq query(&rec);
+            node = skiplist_find_greater_or_equal(index, &query.snode);
+            return;
+        }
+        end = array->count.load(std::memory_order_acquire);
+        size_t high = end;
+        while (pos < high) {
+            const size_t mid = pos + (high - pos) / 2;
+            if (array->at(mid)->seqNum < first) pos = mid + 1;
+            else high = mid;
+        }
+    }
+
+    /** Each cursor has exactly one owner of its pin. */
+    SequenceScan(const SequenceScan&) = delete;
+    /** A live pin cannot be replaced by assignment. */
+    SequenceScan& operator=(const SequenceScan&) = delete;
+
+    /** Release a remaining skiplist pin if traversal stops at a cutoff or failure. */
+    ~SequenceScan() { if (node) skiplist_release_node(node); }
+
+    /** Borrow the current record, or return null at the captured end. */
+    Record* get() const {
+        if (array) return pos < end ? array->at(pos) : nullptr;
+        return node ? _get_entry(node, RecNodeSeq, snode)->rec : nullptr;
+    }
+
+    /** Move forward while keeping the next generic node pinned. */
+    void next() {
+        if (array) {
+            ++pos;
+        } else {
+            auto* prev = node;
+            node = skiplist_next(index, prev);
+            skiplist_release_node(prev);
+        }
+    }
+};
+
+/** The creating log retains ownership until its last pin is released. */
+MemTable::MemTable(const LogFile* log_file, bool append_array)
     : startSeqNum(0)
     , minSeqNum(NOT_INITIALIZED)
     , flushedSeqNum(NOT_INITIALIZED)
@@ -247,8 +354,12 @@ MemTable::MemTable(const LogFile* log_file)
     idxByKey = new skiplist_raw();
     skiplist_init(idxByKey, MemTable::cmpKey);
 
-    idxBySeq = new skiplist_raw();
-    skiplist_init(idxBySeq, RecNodeSeq::cmp);
+    if (append_array) {
+        sequenceArray = new SequenceArray(logFile->logMgr->getDbConfig()->maxEntriesInLogFile);
+    } else {
+        idxBySeq = new skiplist_raw();
+        skiplist_init(idxBySeq, RecNodeSeq::cmp);
+    }
 
     // 1M bits (128KB) for 16384 entries.
     uint64_t bf_bitmap_size =
@@ -311,6 +422,7 @@ MemTable::~MemTable() {
         delete idxBySeq;
     }
 
+    delete sequenceArray;
     if (bfByKey) {
         delete bfByKey;
         bfByKey = nullptr;
@@ -485,6 +597,9 @@ Status MemTable::putNewRecord(const Record& _rec) {
         rec_local.kv.value = SizedBuf();
     }
 
+    if (sequenceArray) {
+        EP( sequenceArray->reserve() );
+    }
     s = assignSeqNum(rec_local);
     if (!s) return s;
 
@@ -495,7 +610,7 @@ Status MemTable::putNewRecord(const Record& _rec) {
 
     // Append into by-seq index
     Record* prev_rec = nullptr;
-    addToBySeqIndex(rec, prev_rec);
+    if (!sequenceArray) addToBySeqIndex(rec, prev_rec);
 
     if (prev_rec) {
         mGuard l(staleLogsLock);
@@ -509,16 +624,21 @@ Status MemTable::putNewRecord(const Record& _rec) {
     }
 
     if (!lastInsertedRec) {
-        increasingOrder = true;
+        increasingOrder.store(true, std::memory_order_relaxed);
     } else {
-        if ( increasingOrder &&
+        if ( isIncreasingOrder() &&
              lastInsertedRec->kv.key > rec->kv.key ) {
-            increasingOrder = false;
+            increasingOrder.store(false, std::memory_order_relaxed);
         }
     }
     lastInsertedRec = rec;
 
-    updateMaxSeqNum(rec_local.seqNum);
+    if (sequenceArray) {
+        sequenceArray->publish(rec);
+        maxSeqNum.store(rec_local.seqNum, std::memory_order_release);
+    } else {
+        updateMaxSeqNum(rec_local.seqNum);
+    }
 
     bytesSize += rec->size();
     return Status();
@@ -577,6 +697,7 @@ Status MemTable::discardDirty(uint64_t seq_begin,
 Status MemTable::findRecordBySeq(const uint64_t seq_num,
                                  Record& rec_out)
 {
+    if (!idxBySeq) return Status::SEQINDEX_UNAVAILABLE;
     if ( flushedSeqNum != NOT_INITIALIZED &&
          seq_num <= flushedSeqNum )
         return Status::ALREADY_PURGED;
@@ -1295,10 +1416,7 @@ Status MemTable::flush(RwSerializer& rws, uint64_t upto, uint64_t& flushed_seq_o
     Status s;
     uint64_t num_flushed = 0;
     uint64_t start_seqnum = NOT_INITIALIZED;
-    Record query_rec;
-    RecNodeSeq query(&query_rec);
-    query.rec->seqNum = ii;
-    skiplist_node* cursor = skiplist_find_greater_or_equal(idxBySeq, &query.snode);
+    SequenceScan scan(*this, ii);
 
     const size_t REC_META_LEN =
         // Flags           CRC for length     seq number
@@ -1328,9 +1446,7 @@ Status MemTable::flush(RwSerializer& rws, uint64_t upto, uint64_t& flushed_seq_o
    try {
     uint8_t len_buf[32];
     memset(len_buf, 0xff, 32);
-    while (cursor) {
-        RecNodeSeq* rec_node = _get_entry(cursor, RecNodeSeq, snode);
-        Record* rec = rec_node->rec;
+    while (Record* rec = scan.get()) {
         if (!valid_number(start_seqnum)) start_seqnum = rec->seqNum;
         if (rec->seqNum > seqnum_upto) break;
 
@@ -1458,10 +1574,8 @@ Status MemTable::flush(RwSerializer& rws, uint64_t upto, uint64_t& flushed_seq_o
             }
         }
 
-        cursor = skiplist_next(idxBySeq, &rec_node->snode);
-        skiplist_release_node(&rec_node->snode);
+        scan.next();
     }
-    if (cursor) skiplist_release_node(cursor);
 
     {   // In case that only a checkpoint is appended without any new record.
         mGuard l(checkpointsLock);
@@ -1484,14 +1598,13 @@ Status MemTable::flush(RwSerializer& rws, uint64_t upto, uint64_t& flushed_seq_o
                "MemTable %ld flushed %ld skiplist %zu, "
                "start_seqnum %ld seqnum_upto %ld",
                logFile->getLogFileNum(), num_flushed,
-               skiplist_get_size(idxBySeq),
+               getNumLogs(),
                start_seqnum, seqnum_upto);
 
     flushed_seq_out = seqnum_upto;
     return Status();
 
    } catch (Status s) {
-    if (cursor) skiplist_release_node(cursor);
     return s;
    }
 }
@@ -1572,16 +1685,9 @@ Status MemTable::getLogsToFlush(const uint64_t seq_num,
         }
     }
 
-    Record query_rec;
-    RecNodeSeq query(&query_rec);
-
-    // Check last put seq number for debugging purpose.
     uint64_t last_seq = 0;
-    query.rec->seqNum = ii;
-    skiplist_node* cursor = skiplist_find_greater_or_equal(idxBySeq, &query.snode);
-    while (cursor) {
-        RecNodeSeq* rec_node = _get_entry(cursor, RecNodeSeq, snode);
-        Record* rec = rec_node->rec;
+    SequenceScan scan(*this, ii);
+    while (Record* rec = scan.get()) {
         if (rec->seqNum > seq_num) break;
 
         if (rec->seqNum == last_seq) {
@@ -1591,10 +1697,8 @@ Status MemTable::getLogsToFlush(const uint64_t seq_num,
         list_out.push_back(rec);
         last_seq = rec->seqNum;
 
-        cursor = skiplist_next(idxBySeq, &rec_node->snode);
-        skiplist_release_node(&rec_node->snode);
+        scan.next();
     }
-    if (cursor) skiplist_release_node(cursor);
 
     _log_info(myLog, "memtable %zu collected %zu logs, seq range %zu - %zu",
               logFile->getLogFileNum(),
@@ -1620,6 +1724,7 @@ Status MemTable::getCheckpoints(const uint64_t seq_num,
 }
 
 size_t MemTable::getNumLogs() const {
+    if (sequenceArray) return sequenceArray->count.load(std::memory_order_acquire);
     return skiplist_get_size(idxBySeq);
 }
 

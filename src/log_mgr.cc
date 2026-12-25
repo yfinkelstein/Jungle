@@ -651,6 +651,8 @@ Status LogMgr::setSN(const Record& rec) {
     // Return error in read-only mode.
     if (getDbConfig()->readOnly) return Status::WRITE_VIOLATION;
 
+    if (opt.appendArray && rec.isCmd()) return Status::INVALID_MODE;
+
     // seqnum should start from 1.
     if ( rec.seqNum == 0 ) return Status::INVALID_SEQNUM;
 
@@ -680,6 +682,14 @@ Status LogMgr::setSN(const Record& rec) {
 
     } while (!lf_info || lf_info->isRemoved());
     LogFileInfoGuard g_li(lf_info);
+
+    // Validate before rotation so a lower sequence cannot start a new file.
+    if (opt.appendArray) {
+        const auto last = g_li->file->getMaxSeqNum();
+        if (valid_number(last) && (last == NOT_INITIALIZED - 1 || rec.seqNum <= last)) {
+            return Status::INVALID_SEQNUM;
+        }
+    }
 
     // If 1) this file is not writable, AND
     //    2) 1) overwrite is not allowed, OR
@@ -799,6 +809,8 @@ uint64_t LogMgr::getVisibleSeqBarrier() {
 Status LogMgr::checkBatchValidity(const std::list<Record>& batch)
 {
     Status s;
+    // An atomic batch can overrun the per-file allocation without a rotation.
+    if (opt.appendArray) return Status::INVALID_MODE;
     const Record& first_rec = *batch.begin();
 
     if ( valid_number(first_rec.seqNum) &&
