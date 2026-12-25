@@ -407,6 +407,27 @@ static inline bool _sl_valid_prev_next(skiplist_node *prev,
     return _sl_valid_node(prev) && _sl_valid_node(next);
 }
 
+/** Read a search hint only. Node publication and lifetime use the existing link protocol. */
+static inline uint8_t _sl_top_layer(skiplist_raw* slist) {
+    uint8_t layer;
+    ATM_LOAD(slist->top_layer, layer);
+    return layer;
+}
+
+/** Sample the same atomic counters updated by insertion and removal. Concurrent
+ * changes can leave the hint stale, and an empty list keeps its prior hint. */
+static inline void _sl_refresh_top_layer(skiplist_raw* slist) {
+    for (int ii = slist->max_layer - 1; ii >= 0; --ii) {
+        uint32_t entries;
+        ATM_LOAD(slist->layer_entries[ii], entries);
+        if (entries) {
+            uint8_t layer = ii;
+            ATM_STORE(slist->top_layer, layer);
+            return;
+        }
+    }
+}
+
 /** On a rejected duplicate, transfer the search reference if requested. Otherwise
  * release it here as for all ordinary inserts. */
 static inline int _skiplist_insert(skiplist_raw *slist,
@@ -443,7 +464,7 @@ insert_retry:
     __SLD_(size_t nh = 0);
     __SLD_(thread_local skiplist_node* history[1024]; (void)history);
 
-    int sl_top_layer = slist->top_layer;
+    int sl_top_layer = _sl_top_layer(slist);
     if (top_layer > sl_top_layer) sl_top_layer = top_layer;
     for (cur_layer = sl_top_layer; cur_layer >= 0; --cur_layer) {
         do {
@@ -568,12 +589,7 @@ insert_retry:
 
             ATM_FETCH_ADD(slist->num_entries, 1);
             ATM_FETCH_ADD(slist->layer_entries[node->top_layer], 1);
-            for (int ii=slist->max_layer-1; ii>=0; --ii) {
-                if (slist->layer_entries[ii] > 0) {
-                    slist->top_layer = ii;
-                    break;
-                }
-            }
+            _sl_refresh_top_layer(slist);
 
             // modification is done for all layers
             _sl_clr_flags(prevs, 0, top_layer);
@@ -636,7 +652,7 @@ find_retry:
     __SLD_(size_t nh = 0);
     __SLD_(thread_local skiplist_node* history[1024]; (void)history);
 
-    uint8_t sl_top_layer = slist->top_layer;
+    uint8_t sl_top_layer = _sl_top_layer(slist);
     for (cur_layer = sl_top_layer; cur_layer >= 0; --cur_layer) {
         do {
             __SLD_(history[nh++] = cur_node);
@@ -867,7 +883,9 @@ erase_node_retry:
     __SLD_(size_t nh = 0);
     __SLD_(thread_local skiplist_node* history[1024]; (void)history);
 
-    int cur_layer = slist->top_layer;
+    int cur_layer = _sl_top_layer(slist);
+    // A stale lower hint must not leave any predecessor of the target uninitialized.
+    if (top_layer > cur_layer) cur_layer = top_layer;
     for (; cur_layer >= 0; --cur_layer) {
         do {
             __SLD_( history[nh++] = cur_node );
@@ -993,12 +1011,7 @@ erase_node_retry:
 
     ATM_FETCH_SUB(slist->num_entries, 1);
     ATM_FETCH_SUB(slist->layer_entries[node->top_layer], 1);
-    for (int ii=slist->max_layer-1; ii>=0; --ii) {
-        if (slist->layer_entries[ii] > 0) {
-            slist->top_layer = ii;
-            break;
-        }
-    }
+    _sl_refresh_top_layer(slist);
 
     // modification is done for all layers
     _sl_clr_flags(prevs, 0, top_layer);
