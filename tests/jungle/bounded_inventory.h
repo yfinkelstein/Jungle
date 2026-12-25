@@ -475,7 +475,8 @@ public:
         require(std::getline(marker, mode) && !marker.eof() && mode == "external-redo-v1" &&
                 marker.peek() == EOF, "wrong resident mode");
         const auto through = position("witness");
-        require((h == 2 || h == 3) && through == (live_array && h == 2 ? 3u : paired ? 4u : 5u) &&
+        require((h == 2 || h == 3) && ((live_array && h == 2 && through == 3) ||
+                through == (paired ? 4u : 5u)) &&
                 (!live_array || paired) && (!index || paired),
                 "wrong fixture receipt");
         Image docs, lsi, tail_docs, tail_lsi;
@@ -611,9 +612,11 @@ public:
 
     /** Publish one run without replacing the raw manifest pointer. L0Lock
      * serializes writers. Existing readers still find COMPACT_SRC and the
-     * log covers the new effect until after addTableFile releases directoryLock. */
-    static void adopt(DB* db, std::unique_ptr<TableFile> file, const Image& gap,
-                      uint32_t partition = 0) {
+     * log covers the new effect until after addTableFile releases directoryLock.
+     * On rejection the caller keeps the prior view and must abandon this live
+     * inventory. Only the failure control supplies an absent target level. */
+    static Status adopt(DB* db, std::unique_ptr<TableFile> file, const Image& gap,
+                        uint32_t partition = 0, size_t level = 0) {
         auto* mgr = db->p->tableMgr;
         std::lock_guard<std::mutex> writer(mgr->L0Lock);
         require(!mgr->isCompactionAllowed() && file->getNumber() == 2, "unsafe adoption");
@@ -631,8 +634,9 @@ public:
         }
         verify_points({db}, gap);
         mgr->mani->adjustMaxTableNumber(2);
-        check(mgr->mani->addTableFile(0, partition, {}, file.get()), "adopt prepared table");
-        file.release();
+        const auto installed = mgr->mani->addTableFile(level, partition, {}, file.get());
+        if (installed.ok()) file.release();
+        return installed;
     }
 
     /** Only the serialized fixture writer may extend a pathless ceiling after Native
@@ -888,7 +892,7 @@ static void publish_live(DB* db, std::unique_ptr<jungle::TableFile> output) {
             "prefix callback missing");
     require(position("CURRENT") == 2 && position("witness") >= 3, "obsolete candidate");
     require(select_inventory(), "selector lost parent");
-    Checker::adopt(db, std::move(output), documents(4));
+    check(Checker::adopt(db, std::move(output), documents(4)), "adopt prepared table");
     Cut after(db);
     require(Checker::images(before.view) == 2 && Checker::images(after.view) == 3,
             "stale or modified snapshot directory");

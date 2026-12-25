@@ -434,18 +434,33 @@ A denied LSI floor leaves the previous selector intact. The matching cut
 binds document sequence 3 and LSI sequence 4 to slot 4 while live readers
 already see document sequence 4 and LSI sequence 6.
 
-One installer admits the prepared directories after validation. The two
-in-memory directory insertions are sequential. The fixture excludes new
-snapshot admission during that handoff. Existing snapshots retain their
-old directories and log pins. Volatile coverage advances only after those
-snapshots close and both installed physical prefixes compare equal.
-An error ends this isolated fixture. Recovery chooses the durable pair,
-validates its Native binding and replays the witnessed suffix in fresh
-registries with both sequence indexes. A speculative slot stays invisible.
+One installer changes the two in-memory directories sequentially. A reader
+atomically acquires one shared pair of pinned snapshots. A worker entering
+between the insertions sees the previous pair with two images per store,
+even when the installer observes three document images and two index
+images. The worker sees all of slot 5 through the pinned resident tail.
+It retains that pair across publication. The oldest pin still sees the
+original slot 3 values.
+
+A complete install captures and checks both new snapshots before replacing
+CURRENT. The installer publishes their handle only after the selector
+barrier succeeds. A subsequent reader sees three images per store.
+Volatile coverage advances after earlier readers release their snapshots
+and both physical prefixes compare equal.
+
+The failure control asks the real index manifest to insert into an absent
+level. The rejection leaves the document directory changed in memory.
+Readers continue to obtain the prior snapshot pair. Neither coverage
+floor moves. The owner closes this generation and discards its unselected
+work. A fresh verifier checks the original selector against the retained
+slot 3 certificate, ignores the abandoned candidate, and replays through
+slot 5. The successful cut needs only slot 5. Both paths run with fresh
+sequence skiplists and append arrays and exclude speculative slot 6.
 
 This fixed workload requires two partitions, one new table per store,
 a bounded first segment and no compaction. The Native reference checkpoint
-remains independently durable. This test grants no authority to prune the
-Raft WAL or replace the production storage owner. Concurrent admission,
-arbitrary cuts, failed installation recovery in the running process,
-quorum failover and power loss still need separate qualification.
+remains independently durable. The shared reader token covers this private
+fixture only. Arbitrary cuts, retirement with long-lived concurrent readers,
+continued writes after an installation error, quorum failover and power
+loss still need separate qualification. The fixture grants no authority
+to prune the Raft WAL or replace the production storage owner.
