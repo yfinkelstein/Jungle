@@ -35,8 +35,8 @@ static void reject_ordinary(const string& path) {
 }
 
 /** Bootstrap both frozen nonempty L0 files directly without a LogMgr. */
-static void seed_resident() {
-    const string path = "base/docs";
+static void seed_resident(bool index = false) {
+    const string path = index ? "base/lsi" : "base/docs";
     require(fs::create_directory(path), "fresh seed");
     mark_resident(path);
     reject_ordinary(path);
@@ -57,9 +57,9 @@ static void seed_resident() {
     tables.setLogger(jungle::DBMgr::get()->getLogger());
     check(tables.init(opts), "create seed tables");
     jungle::Record a, b;
-    a.kv = jungle::KV("p", "red");
+    a.kv = index ? jungle::KV("red/p", "p") : jungle::KV("p", "red");
     a.seqNum = 1;
-    b.kv = jungle::KV("c", "teal");
+    b.kv = index ? jungle::KV("teal/c", "c") : jungle::KV("c", "teal");
     b.seqNum = 2;
     std::list<jungle::Record*> batch{&a, &b};
     std::list<uint64_t> checkpoints;
@@ -333,7 +333,11 @@ static void switch_inventory() {
 }
 
 /** Each phase runs in a process with a new ForestDB handle cache. */
-enum class Phase { FailDocs, FailIndex, Build, Recover, Select, Overlap, CheckOverlap, Seed, Adopt, Reopen };
+enum class Phase { FailDocs, FailIndex, Build, Recover, Select, Overlap, CheckOverlap, Seed, Adopt, Reopen,
+                   PairSeed, PairSplit, PairPrepared, PairSelect, PairRecover, PairReject };
+
+/** Run one private two-store transition or recovery attempt. */
+static void pair_phase(Phase phase);
 
 /** One DB lifecycle phase for live L0 adoption. */
 static void live_phase(Phase phase);
@@ -350,7 +354,10 @@ static void inventory_child(Phase phase) {
     jungle::GlobalConfig global;
     global.numCompactorThreads = global.numFlusherThreads = 0;
     check(jungle::init(global), "init inventory");
-    if (phase == Phase::Seed || phase == Phase::Adopt || phase == Phase::Reopen) {
+    if (phase >= Phase::PairSeed) {
+        pair_phase(phase);
+        require(!headers && !markers && !other_bytes, "resident pair wrote segments");
+    } else if (phase == Phase::Seed || phase == Phase::Adopt || phase == Phase::Reopen) {
         live_phase(phase);
     } else if (phase == Phase::Overlap) {
         overlap_apply();
@@ -373,7 +380,7 @@ static void inventory_child(Phase phase) {
         stage_store("lsi", phase == Phase::FailIndex, {&rec});
     }
     check(jungle::shutdown(), "shutdown inventory");
-    require(phase == Phase::Seed || protected_opens >= 4, "missing descriptor guards");
+    require(phase == Phase::Seed || phase == Phase::PairSeed || protected_opens >= 4, "missing descriptor guards");
     fprintf(stderr, "phase %d checked %u read-only opens\n", int(phase), protected_opens.load());
 }
 
@@ -392,8 +399,10 @@ static void inventory_phase(Phase phase) {
     }
     int status;
     const bool fault = phase == Phase::FailDocs || phase == Phase::FailIndex;
+    const int expected = fault ? 42 : phase == Phase::PairSplit ? 43 :
+                         phase == Phase::PairPrepared ? 44 : phase == Phase::PairReject ? 45 : 0;
     require(waitpid(pid, &status, 0) == pid && WIFEXITED(status) &&
-            WEXITSTATUS(status) == (fault ? 42 : 0), "unexpected inventory exit " + std::to_string(status));
+            WEXITSTATUS(status) == expected, "unexpected inventory exit " + std::to_string(status));
 }
 
 /** Keep an independent byte oracle for every shared file, only for testing. */
@@ -458,19 +467,23 @@ public:
     /** Create a real registered DB only after validating all physical versions.
      * Single coordinator, fresh paths, fixed two-partition test inventory.
      * Failed initialization releases every partial owner before propagating. */
-    static DB* resident(const string& path, unsigned floor) {
+    static DB* resident(const string& path, unsigned h, bool paired = false, bool index = false) {
         std::ifstream marker(path + "/.jungle-resident");
         string mode;
         require(std::getline(marker, mode) && !marker.eof() && mode == "external-redo-v1" &&
                 marker.peek() == EOF, "wrong resident mode");
-        const auto limit = position("witness");
-        require((floor == 2 || floor == 3) && limit == 5, "wrong fixture receipt");
-        // Independent fixture budget on retained effects, not an admission witness.
-        require(limit - floor <= 3, "resident effect budget");
-        const auto retained = documents(limit);
-        require(retained.floor == limit, "incomplete retained replay");
-        const auto expected = documents(floor);
-        for (unsigned n = 0; n < floor; ++n) {
+        const auto through = position("witness");
+        require((h == 2 || h == 3) && through == (paired ? 4u : 5u) && (!index || paired),
+                "wrong fixture receipt");
+        Image docs, lsi, tail_docs, tail_lsi;
+        replay(0, h, nullptr, nullptr, docs, lsi);
+        replay(0, through, nullptr, nullptr, tail_docs, tail_lsi);
+        const auto& expected = index ? lsi : docs;
+        const auto floor = expected.floor;
+        const auto limit = index ? tail_lsi.floor : tail_docs.floor;
+        // One index change can require a delete and an insertion.
+        require(limit > floor && limit - floor <= (index ? 4u : 3u), "resident effect budget");
+        for (unsigned n = 0; n < h; ++n) {
             const auto name = TableFile::getTableFileName(path, 0, n);
             require(fs::is_regular_file(name) && fs::is_regular_file(name + ".bf"),
                     "missing covered table");
@@ -504,18 +517,20 @@ public:
             TableStats stats;
             TableHierarchy hierarchy;
             check(p->tableMgr->getStats(stats, &hierarchy), "verify receipt");
-            require(hierarchy.size() == 1 && hierarchy.at(0).size() == floor &&
+            require(hierarchy.size() == 1 && hierarchy.at(0).size() == h &&
                     stats.numKvs == floor, "inventory coverage mismatch");
             std::map<uint64_t, uint32_t> actual;
             for (const auto& t : hierarchy.at(0)) actual.emplace(t.tableIdx, t.partitionIdx);
+            const auto changed = paired ? get_murmur_hash(SizedBuf(index ? "red/p" : "p"), 2) : 0u;
             require(actual.at(0) == 0 && actual.at(1) == 1 &&
-                    (floor == 2 || actual.at(2) == 0), "misrouted receipt");
+                    (h == 2 || actual.at(2) == changed), "misrouted receipt");
             for (const auto& [key, version] : expected.keys) {
                 Record record;
                 Record::Holder guard(record);
                 record.kv.key = SizedBuf(key);
                 check(p->tableMgr->get(nullptr, record, false), "verify sealed key");
-                require(record.seqNum == version.second && record.kv.value.toString() == version.first,
+                require(record.seqNum == version.second && record.isDel() == (version.first == "-") &&
+                        (record.isDel() || record.kv.value.toString() == version.first),
                         "wrong partition contents");
             }
             cfg.readOnly = false;
@@ -665,15 +680,9 @@ static void check_pair(DB* docs, DB* lsi, unsigned h) {
     verify_points({lsi}, i);
 }
 
-/** Drive real foreground memtables independently of the read-only base.
- * Park after writing docs while holding the sealed index pointers. */
-static void overlap_apply() {
-    require(fs::create_directory("active") && fs::create_directory("next"), "new overlap dirs");
-    auto* docs = open_store("active/docs");
-    auto* lsi = open_store("active/lsi");
-    Image d, i;
-    require(position("witness") >= 4 && position("CURRENT") == 2, "unwitnessed apply");
-    replay(0, 3, docs, lsi, d, i);
+/** Hold both snapshot pins through optional publication. The worker can
+ * simulate abrupt process loss after the first store is durable. */
+static void stage_overlap(DB* docs, DB* lsi, bool crash = false, void (*publish)() = nullptr) {
     {
         Cut doc(docs), index(lsi);
         require(doc.bound == 3 && index.bound == 4, "wrong sealed bounds");
@@ -685,6 +694,10 @@ static void overlap_apply() {
         auto worker = std::async(std::launch::async, [&] {
             stage_store("docs", false, jungle::checker::Checker::borrow(doc.view, 2, doc.bound));
             auto batch = jungle::checker::Checker::borrow(index.view, 2, index.bound);
+            if (crash) {
+                persist("next");
+                _exit(43);
+            }
             parked.set_value();
             require(proceed.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
                     "foreground writer did not resume staging");
@@ -712,12 +725,25 @@ static void overlap_apply() {
         require(position("CURRENT") == 2 && !fs::exists("next/lsi"), "early publication");
         resume.set_value();
         worker.get();
+        if (publish) publish();
         check_pair(doc.view, index.view, 3);
         check_pair(docs, lsi, 4);
         require(!other_bytes && protected_opens >= 4, "payload write or missing source guards");
         fprintf(stderr, "parked H3 docs=3 index=4, applied H4 docs=4 index=6, payload bytes=%zu\n",
                 other_bytes.load());
     }
+}
+
+/** Drive real foreground memtables independently of the read-only base.
+ * Park after writing docs while holding the sealed index pointers. */
+static void overlap_apply() {
+    require(fs::create_directory("active") && fs::create_directory("next"), "new overlap dirs");
+    auto* docs = open_store("active/docs");
+    auto* lsi = open_store("active/lsi");
+    Image d, i;
+    require(position("witness") >= 4 && position("CURRENT") == 2, "unwitnessed apply");
+    replay(0, 3, docs, lsi, d, i);
+    stage_overlap(docs, lsi);
     // The independent foreground tail is disposable. Normal close would
     // synchronize it and would obscure what the sealed table job wrote.
     _exit(0);
@@ -747,15 +773,20 @@ static void check_overlap() {
 
 /** Update p and then reverse the update, so both the document and every
  * affected index key disagree between the captured cut and the latest view. */
-static void overlap_test() {
+static void overlap_redo() {
     string value = "blue";
     while (jungle::get_murmur_hash(jungle::SizedBuf(value + "/p"), 2) != 1) {
         require(value.size() < 32, "cannot find same-partition index update");
         value += "x";
     }
-    write_file("redo", "1 p - red\n2 c - teal\n3 p red " + value + "\n4 p " + value + " red\n");
+    write_file("redo", "1 p - red\n2 c - teal\n3 p red " + value + "\n4 p " + value + " red\n5 z - speculative\n");
     write_file("witness", "4");
     persist(".");
+}
+
+/** Check staging from an ordinary pair of foreground stores. */
+static void overlap_test() {
+    overlap_redo();
     require(fs::create_directory("base"), "base dir");
     run("base", 0, 2, Mode::Build);
     write_file("CURRENT", "2");

@@ -6,8 +6,12 @@ binary=${1:?provide the bounded_inventory_test executable}
 out=$(mktemp -d adoption-trace.XXXXXXXX)
 echo "Traces in $out"
 args=(-ff -yy -s 512 -e trace=%file,write,writev,pwrite64,pwritev,pwritev2,copy_file_range,sendfile,ftruncate,fsync,fdatasync,close)
-strace "${args[@]}" -o "$out/resident" "$binary" --resident
-strace "${args[@]}" -o "$out/ordinary" "$binary" --live
+if [[ ${2:-} == --resident-pair ]]; then
+    strace "${args[@]}" -o "$out/pair" "$binary" --resident-pair
+else
+    strace "${args[@]}" -o "$out/resident" "$binary" --resident
+    strace "${args[@]}" -o "$out/ordinary" "$binary" --live
+fi
 python3 - "$out" <<'PY'
 """Check both controls and classify successful file I/O by decoded destination."""
 from collections import Counter
@@ -25,13 +29,18 @@ groups = {
     'segment': r'log\d+_\d+',
     'log_manifest': r'log\d+_manifest(?:\.bak)?',
 }
-for mode in ('resident', 'ordinary'):
+modes = ('resident', 'ordinary')
+if any(Path(sys.argv[1]).glob('pair.*')):
+    modes = ('pair',)
+    groups.update(receipt='receipt', synthetic_redo='redo', simulated_witness='witness')
+for mode in modes:
     totals = Counter()
+    writes = Counter()
     barriers = Counter()
     renamed = False
     for trace in Path(sys.argv[1]).glob(mode + '.*'):
         for line in trace.read_text(errors='replace').splitlines():
-            if mode == 'resident' and re.search(r'log[0-9]{4}_', line):
+            if mode != 'ordinary' and re.search(r'log[0-9]{4}_', line):
                 raise SystemExit('unexpected serving log operation: ' + line)
             if re.match(r'rename\("NEXT", "CURRENT"\)\s+= 0', line):
                 renamed = True
@@ -50,11 +59,12 @@ for mode in ('resident', 'ordinary'):
                         barriers[group] += 1
                     else:
                         totals[group] += int(count)
+                        writes[group] += 1
                     break
     required = ['table', 'bloom', 'table_manifest', 'selector']
-    required += ['mode_marker'] if mode == 'resident' else ['segment', 'log_manifest']
+    required += ['mode_marker'] if mode != 'ordinary' else ['segment', 'log_manifest']
     if not renamed or not all(totals[name] for name in required):
         raise SystemExit('missing control I/O for ' + mode + ' ' + str(totals))
     for group in groups:
-        print(mode, group, 'bytes', totals[group], 'barriers', barriers[group])
+        print(mode, group, "writes", writes[group], 'bytes', totals[group], 'barriers', barriers[group])
 PY

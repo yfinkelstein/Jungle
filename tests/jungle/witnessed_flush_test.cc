@@ -550,6 +550,7 @@ static void delta_test() {
 
 #ifdef BOUNDED_INVENTORY
 #include "bounded_inventory.h"
+#include "resident_pair.h"
 #endif
 
 /** Exercise actual process loss after a partial checkpoint, then recover
@@ -567,7 +568,8 @@ int main(int argc, char** argv) {
         persist(".");
 #ifdef BOUNDED_INVENTORY
         resident_case = argc == 2 && string(argv[1]) == "--resident";
-        if (resident_case || (argc == 2 && string(argv[1]) == "--live")) live_test();
+        if (argc == 2 && string(argv[1]) == "--resident-pair") resident_pair_test();
+        else if (resident_case || (argc == 2 && string(argv[1]) == "--live")) live_test();
         else if (argc == 2 && string(argv[1]) == "--overlap") overlap_test();
         else bounded_test();
         fs::current_path(original);

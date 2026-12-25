@@ -332,3 +332,83 @@ The resident trace also contained zero serving log path operations.
 This comparison checks I/O coverage. The ordinary control has a private
 working directory and no external suffix replay. Its byte difference
 cannot predict workload speed or device write amplification.
+
+## One recovery selector for two resident stores
+
+Run `bounded_inventory_test --resident-pair` or CTest `resident_pair_test`.
+The standalone Linux fixture registers real resident Jungle document and
+index handles. It simulates a fixed catalog, complete retained redo and
+a local committed prefix of 4. It does not link NativeRedoApply, NuRaft,
+or a NativeCommitFrontier. The replay contract requires a verified
+origin no later than the witness and every effect in (origin, witness].
+The fixture has no no-op slots. A missing entry fails verification.
+
+| Logical position | Document sequence | Index sequence | Role |
+|---|---:|---:|---|
+| 2 | 2 | 2 | Original root |
+| 3 | 3 | 4 | Sealed update with an index delete and insert |
+| 4 | 4 | 6 | Committed reversal while the staging worker holds index pointers |
+| 5 | — | — | Speculative insert excluded from both stores |
+
+The single writer pins both stores between logical sets. A worker stages
+documents and parks before writing the index. The writer applies 4 and
+checks the sealed snapshots. The worker then checks pointer stability and
+finishes the index. Both H=2 and H=3 snapshot pairs survive the selector
+change and H=4 stays visible to live reads. Dirty close drops the tail.
+The live DBs retain the old table inventories. This tests atomic restart
+selection only. It neither publishes two live table directories together
+nor retires a log prefix.
+
+A child exits after document preparation or after both verified stores
+are durable but before selector replacement. Each time a fresh process
+recovers both stores from H=2 plus 3 and 4. A successful installation
+replaces CURRENT once and syncs the directory. Recovery now uses H=3 plus
+4 alone. Each recovery checks local floors, maxima, values, tombstones
+and absence of the speculative keys. Separate processes reject half a
+document table, half an index Bloom, partial index and DB manifests,
+an incorrect index floor in the common receipt, a witness behind the
+cut and redo ending immediately before 4. The fixture restores each
+faulted file in turn and verifies both stores again. The predecessor
+table and Bloom bytes must remain unchanged.
+
+The receipt lists primary file lengths for a fixed layout. It cannot
+authenticate contents, prove catalog identity or detect every same-size
+corruption. The fixture rereads the full redo prefix for its oracle.
+Production witness binding, offset-based replay, admission backpressure,
+concurrent installers, compaction, retention and power loss are open.
+
+### Paired cost
+
+Each successful staged pair adds two L0 data files and two Bloom files.
+With immutable ForestDB b577173d the new files were 53,248 bytes of
+table and 131,080 bytes of Bloom per store. Eight inherited data and
+Bloom names are hard links. A single receipt and selector cover six
+tables and six Blooms across both stores. Receipt verification scales
+with inventory size and the independent oracle scales with redo length.
+The test uses two snapshot pairs and one staging worker.
+
+Run `tests/jungle/trace_resident_adoption.sh /path/to/bounded_inventory_test --resident-pair`
+for the complete fault matrix. The installation columns isolate the
+successful selector process and its staging worker using the per-thread
+traces with the NEXT rename and the corresponding fresh table creation.
+Writes include kernel copies. Syncs exclude directory barriers. Full
+totals also include seed, interrupted candidates and deliberate partial
+file replacements. No serving log path appeared in any trace.
+
+| File class | Install writes | Install bytes | Install syncs | Full bytes | Full syncs |
+|---|---:|---:|---:|---:|---:|
+| Tables | 123 | 141368 | 10 | 642074 | 41 |
+| Blooms | 8 | 524320 | 10 | 2424980 | 41 |
+| Table manifests | 46 | 576 | 8 | 2196 | 36 |
+| DB manifests | 4 | 112 | 4 | 518 | 22 |
+| Mode markers | 2 | 34 | 4 | 119 | 16 |
+| Pair receipt | 1 | 486 | 1 | 1816 | 4 |
+| Selector | 1 | 1 | 1 | 2 | 2 |
+| Serving segments | 0 | 0 | 0 | 0 | 0 |
+| Log manifests | 0 | 0 | 0 | 0 | 0 |
+| Synthetic redo | 0 | 0 | 0 | 197 | 3 |
+| Simulated witness | 0 | 0 | 0 | 3 | 3 |
+
+The synthetic redo and witness totals include the original harness
+fixture before the paired workload replaces it. These numbers do not
+measure Raft I/O, device amplification or throughput.
