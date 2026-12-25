@@ -13,7 +13,7 @@ std::atomic<bool> fail_fresh{false};
 /** The initial writer runs before the parent freezes any files. */
 static bool frozen = false;
 /** Reopened outputs are also immutable once staging has completed. */
-static bool selected_reader = false;
+static std::atomic<bool> selected_reader{false};
 /** Count actual read-only predecessor opens to guard against a missing wrapper. */
 static std::atomic<unsigned> protected_opens{0};
 
@@ -139,13 +139,8 @@ public:
     }
 };
 
-/** Copy private metadata, share only sealed table and Bloom inodes. Seed
- * the empty log from the same local floor as Jungle's offline builder. */
-static void stage_store(const string& store, bool fail, std::list<jungle::Record*> batch) {
-    require(!batch.empty(), "missing sealed effects");
-    const auto floor = batch.back()->seqNum;
-    const fs::path base = fs::path("base") / store;
-    const fs::path dst = fs::path("next") / store;
+/** Share frozen data inodes and copy only the candidate's mutable metadata. */
+static void link_inventory(const fs::path& base, const fs::path& dst) {
     require(fs::create_directory(dst), "new store");
     for (auto name : {"db_manifest", "db_manifest.bak", "table0000_manifest"})
         fs::copy_file(base / name, dst / name);
@@ -156,6 +151,15 @@ static void stage_store(const string& store, bool fail, std::list<jungle::Record
             require(fs::equivalent(base / name, dst / name), "unshared inode");
         }
     }
+}
+
+/** Prepare a fresh private table and the corresponding empty log floor. */
+static void stage_store(const string& store, bool fail, std::list<jungle::Record*> batch,
+                        const fs::path& source = "base") {
+    require(!batch.empty(), "missing sealed effects");
+    const auto floor = batch.back()->seqNum;
+    const fs::path dst = fs::path("next") / store;
+    link_inventory(source / store, dst);
     jungle::FileOpsPosix ops;
     jungle::DBConfig config;
     config.numL0Partitions = 2;
@@ -267,7 +271,10 @@ static void switch_inventory() {
 }
 
 /** Each phase runs in a process with a new ForestDB handle cache. */
-enum class Phase { FailDocs, FailIndex, Build, Recover, Select, Overlap, CheckOverlap };
+enum class Phase { FailDocs, FailIndex, Build, Recover, Select, Overlap, CheckOverlap, Seed, Adopt, Reopen };
+
+/** One DB lifecycle phase for live L0 adoption. */
+static void live_phase(Phase phase);
 
 /** Stage a snapshot while the only foreground writer applies a later set. */
 static void overlap_apply();
@@ -277,11 +284,13 @@ static void check_overlap();
 /** Run a serialized phase with both maintenance worker pools disabled. */
 static void inventory_child(Phase phase) {
     protected_opens = 0;
-    selected_reader = phase == Phase::Select || phase == Phase::Recover || phase == Phase::CheckOverlap;
+    selected_reader = phase == Phase::Select || phase == Phase::Recover || phase == Phase::CheckOverlap || phase == Phase::Reopen;
     jungle::GlobalConfig global;
     global.numCompactorThreads = global.numFlusherThreads = 0;
     check(jungle::init(global), "init inventory");
-    if (phase == Phase::Overlap) {
+    if (phase == Phase::Seed || phase == Phase::Adopt || phase == Phase::Reopen) {
+        live_phase(phase);
+    } else if (phase == Phase::Overlap) {
         overlap_apply();
     } else if (phase == Phase::CheckOverlap) {
         check_overlap();
@@ -302,7 +311,7 @@ static void inventory_child(Phase phase) {
         stage_store("lsi", phase == Phase::FailIndex, {&rec});
     }
     check(jungle::shutdown(), "shutdown inventory");
-    require(protected_opens >= 4, "missing descriptor guards");
+    require(phase == Phase::Seed || protected_opens >= 4, "missing descriptor guards");
     fprintf(stderr, "phase %d checked %u read-only opens\n", int(phase), protected_opens.load());
 }
 
@@ -384,6 +393,63 @@ namespace jungle::checker {
  * This binary never links the standalone checker tool. */
 class Checker {
 public:
+    /** Serve with a single foreground writer and no maintenance competitors. */
+    static void freezeRouting(DB* db) {
+        db->p->tableMgr->disallowCompaction();
+        require(!db->p->tableMgr->isCompactionAllowed(), "compaction still enabled");
+    }
+
+    /** Count images in this pinned directory, independent of the latest root. */
+    static size_t images(DB* snapshot) {
+        return snapshot->sn->tableList->images.size();
+    }
+
+    /** Verify that the sealed key left the live log and the later effect
+     * still occupies its original sequence in the same memtable. */
+    static void verifyTail(DB* db, const string& sealed) {
+        Record rec;
+        Record::Holder hold(rec);
+        require(db->p->logMgr->get(NOT_INITIALIZED, nullptr, SizedBuf(sealed), rec)
+                == Status::KEY_NOT_FOUND, "sealed log still shadows table");
+        check(db->p->logMgr->getSN(4, rec), "lookup tail in active log");
+        require(rec.kv.key.toString() == "c" && rec.kv.value.toString() == "later",
+                "tail overwritten");
+    }
+
+    /** Open a sealed output against the live manager, retaining sole ownership
+     * until insertion. This test never reopens the disposable live path. */
+    static std::unique_ptr<TableFile> prepare(DB* db) {
+        auto* mgr = db->p->tableMgr;
+        auto file = std::make_unique<TableFile>(mgr);
+        file->setLogger(mgr->myLog);
+        check(file->load(0, 2, "next/docs/table0000_00000002", mgr->opt.fOps, {}),
+              "load prepared immutable L0");
+        return file;
+    }
+
+    /** Publish one run without replacing the raw manifest pointer. L0Lock
+     * serializes writers. Existing readers still find COMPACT_SRC and the
+     * log covers the new effect until after addTableFile releases directoryLock. */
+    static void adopt(DB* db, std::unique_ptr<TableFile> file, const Image& gap) {
+        auto* mgr = db->p->tableMgr;
+        std::lock_guard<std::mutex> writer(mgr->L0Lock);
+        require(!mgr->isCompactionAllowed() && file->getNumber() == 2, "unsafe adoption");
+        std::list<TableInfo*> old;
+        check(mgr->mani->getL0Tables(0, old), "get previous normal");
+        const bool ready = old.size() == 1 && old.front()->isNormal() && !old.front()->number;
+        if (ready) old.front()->setCompactSrc();
+        for (auto* t : old) t->done();
+        require(ready, "stale live inventory");
+        Record absent;
+        Record::Holder hold(absent);
+        require(db->p->logMgr->get(NOT_INITIALIZED, nullptr, SizedBuf("p"), absent)
+                    == Status::KEY_NOT_FOUND, "old key masked by log");
+        verify_points({db}, gap);
+        mgr->mani->adjustMaxTableNumber(2);
+        check(mgr->mani->addTableFile(0, 0, {}, file.get()), "adopt prepared table");
+        file.release();
+    }
+
     /** Borrow (parent, bound] from the pinned files without copying payloads.
      * The caller keeps the snapshot open through setBatch. No overwrite,
      * purge, automatic flush, or concurrent unpin is allowed in this test. */
@@ -542,4 +608,178 @@ static void overlap_test() {
     require(select_inventory() && position("CURRENT") == 3, "select sealed pair");
     inventory_phase(Phase::CheckOverlap);
     require(predecessor_bytes() == oracle, "modified predecessor");
+}
+
+/** Reconstruct the logical oracle for the single-document-store experiment. */
+static Image documents(unsigned h) {
+    Image d, unused;
+    replay(0, h, nullptr, nullptr, d, unused);
+    return d;
+}
+
+/** Exercise an ordinary table-backed prefix callback while the same DB adopts
+ * a new run. Neither the callback nor the old snapshots own the new table. */
+static void publish_live(DB* db, std::unique_ptr<jungle::TableFile> output) {
+    using jungle::checker::Checker;
+    Cut before(db);
+    require(Checker::images(before.view) == 2, "wrong prior directory");
+    std::promise<void> entered, release;
+    auto started = entered.get_future();
+    auto resume = release.get_future();
+    /** Hold an actual table reader across source status and directory changes. */
+    auto reader = std::async(std::launch::async, [&] {
+        /** The p prefix exists exclusively on the table being demoted. */
+        auto callback = [&](const jungle::SearchCbParams& p) {
+            entered.set_value();
+            require(resume.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
+                    "publisher stalled");
+            require(p.rec.seqNum == 1 && p.rec.kv.value.toString() == "red",
+                    "prefix source invalidated");
+            return jungle::SearchCbDecision::STOP;
+        };
+        return db->getRecordsByPrefix(jungle::SizedBuf("p"), callback);
+    });
+    require(started.wait_for(std::chrono::seconds(30)) == std::future_status::ready,
+            "prefix callback missing");
+    require(position("CURRENT") == 2 && position("witness") >= 3, "obsolete candidate");
+    require(select_inventory(), "selector lost parent");
+    Checker::adopt(db, std::move(output), documents(4));
+    Cut after(db);
+    require(Checker::images(before.view) == 2 && Checker::images(after.view) == 3,
+            "stale or modified snapshot directory");
+    release.set_value();
+    check(reader.get(), "finish prefix");
+    // The foreground WAL is a control. Retire its prefix only after the
+    // selected output is both durable and reachable from ordinary reads.
+    jungle::FlushOptions retire;
+    retire.purgeOnly = true;
+    check(db->flushLogs(retire, 3), "retire covered prefix");
+    uint64_t floor = 0;
+    check(db->getLastFlushedSeqNum(floor), "retired floor");
+    require(floor == 3, "advanced into active tail");
+    verify_points({db}, documents(4));
+    verify_points({before.view}, documents(4));
+    verify_points({after.view}, documents(4));
+}
+
+/** Use one foreground DB from apply through publication and further writes.
+ * The selected root is the only recovery target. The live path is scratch. */
+static void adopt_live() {
+    using jungle::checker::Checker;
+    require(fs::create_directory("live") && fs::create_directory("next"), "new directories");
+    link_inventory("base/docs", "live/docs");
+    // Only the empty baseline segment and log metadata are private to this
+    // writer. Existing table and Bloom data are protected by the open guards.
+    for (auto name : {"log0000_manifest", "log0000_manifest.bak", "log0000_00000000"})
+        fs::copy_file(fs::path("base/docs") / name, fs::path("live/docs") / name);
+    jungle::DBConfig cfg;
+    cfg.numL0Partitions = 2;
+    cfg.autoLogFlush = false;
+    cfg.directIoOpt.enabled = false;
+    cfg.bloomFilterBitsPerUnit = 10;
+    cfg.useBloomFilterForGet = true;
+    DB* db = nullptr;
+    check(DB::open(&db, "live/docs", cfg), "open live writer");
+    Checker::freezeRouting(db);
+    {
+        Cut old(db);
+        require(old.bound == 2, "wrong initial floor");
+        Image d, unused;
+        replay(2, 3, db, nullptr, d, unused);
+        Cut sealed(db);
+        require(sealed.bound == 3, "wrong cut");
+        auto batch = Checker::borrow(sealed.view, 2, sealed.bound);
+        require(batch.size() == 1 && jungle::get_murmur_hash(batch.front()->kv.key, 2) == 0,
+                "unexpected touched partition");
+        const auto key = batch.front()->kv.key.toString();
+        stage_store("docs", false, std::move(batch), "live");
+        check(db->set(jungle::KV("c", "later")), "advance foreground");
+        check(db->sync(true), "sync control WAL");
+        persist("next");
+        const int fd = open(".", O_RDONLY | O_DIRECTORY);
+        require(fd >= 0 && !fsync(fd) && !close(fd), "sync staged root");
+        selected_reader = true;
+        DB* candidate = open_store("next/docs", true);
+        verify_points({candidate}, documents(3));
+        uint64_t coverage = 0;
+        check(candidate->getLastFlushedSeqNum(coverage), "candidate flush floor");
+        require(coverage == 3, "candidate lacks sealed coverage");
+        check(DB::close(candidate), "close verification reader");
+        auto output = Checker::prepare(db);
+        verify_points({db}, documents(4));
+        publish_live(db, std::move(output));
+        Checker::verifyTail(db, key);
+        verify_points({db}, documents(4));
+        verify_points({old.view}, documents(2));
+        verify_points({sealed.view}, documents(3));
+        jungle::Record missing;
+        jungle::Record::Holder hold(missing);
+        require(old.view->getRecordByKey(key, missing) == Status::KEY_NOT_FOUND,
+                "new table leaked into old view");
+        check(db->set(jungle::KV("z", "post")), "write after adoption");
+        uint64_t high = 0;
+        check(db->getMaxSeqNum(high), "foreground maximum");
+        require(high == 5, "lost active sequence");
+        verify_points({db}, documents(5));
+        verify_points({sealed.view}, documents(3));
+        fprintf(stderr, "adopted H3, retained seq 4, continued through 5, control WAL bytes %zu\n",
+                other_bytes.load());
+    }
+    check(DB::close(db), "close live");
+}
+
+/** Build the prior root, run the live transition or independently reopen
+ * both immutable cuts without relying on the foreground WAL. */
+static void live_phase(Phase phase) {
+    if (phase == Phase::Seed) {
+        DB* db = open_store("base/docs");
+        Image docs, unused;
+        replay(0, 2, db, nullptr, docs, unused);
+        check(seal(db, docs), "seal base");
+        check(DB::close(db), "close base");
+    } else if (phase == Phase::Adopt) {
+        adopt_live();
+    } else {
+        require(position("CURRENT") == 3, "incorrect durable selector");
+        for (auto h : {2u, 3u}) {
+            DB* db = open_store(h == 2 ? "base/docs" : "next/docs", true);
+            verify_points({db}, documents(h));
+            uint64_t seq = 0;
+            check(db->getMaxSeqNum(seq), "reopened maximum");
+            require(seq == h, "foreground leaked into reopened root");
+            check(db->getLastFlushedSeqNum(seq), "reopened coverage");
+            require(seq == h, "reopened coverage mismatch");
+            jungle::Record missing;
+            jungle::Record::Holder hold(missing);
+            require(db->getRecordByKey("z", missing) == Status::KEY_NOT_FOUND,
+                    "unsealed post-adoption effect persisted");
+            check(DB::close(db), "close recovery root");
+        }
+    }
+}
+
+/** One touched hash with an existing key and one unaffected partition.
+ * The foreground suffix has an explicit local witness but is not recovered. */
+static void live_test() {
+    string key = "s";
+    while (jungle::get_murmur_hash(jungle::SizedBuf(key), 2)) {
+        require(key.size() < 32, "no matching hash");
+        key += "s";
+    }
+    write_file("redo", "1 p - red\n2 c - teal\n3 " + key +
+               " - fresh\n4 c teal later\n5 z - post\n");
+    write_file("witness", "5");
+    require(fs::create_directory("base"), "base directory");
+    persist(".");
+    inventory_phase(Phase::Seed);
+    write_file("CURRENT", "2");
+    persist(".");
+    frozen = true;
+    inventory_phase(Phase::Adopt);
+    for (auto name : {"table0000_00000000", "table0000_00000000.bf",
+                      "table0000_00000001", "table0000_00000001.bf"})
+        require(fs::equivalent(fs::path("base/docs") / name, fs::path("next/docs") / name),
+                "inherited table replaced");
+    fs::remove_all("live");
+    inventory_phase(Phase::Reopen);
 }

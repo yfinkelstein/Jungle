@@ -191,3 +191,57 @@ counts, inventory size and floors in a fresh process. It selects H=3 and
 repeats those checks. This demonstrates progress across a parked job.
 It does not exercise simultaneous storage calls, live inventory adoption,
 durable foreground recovery, or production Raft replay.
+
+## One live serving DB adopts one prepared L0
+
+The Linux `live_adoption_test` exercises `--live` on the same bounded
+test binary. It uses one writable DB throughout foreground apply and
+adoption. The H=2 root and the prepared H=3 root remain private recovery
+inventories. A disposable working directory links the H=2 table and
+Bloom inodes and receives separate mutable metadata and the initial
+header and marker segment. Its writable open sees the complete matching
+inventory. Unselected files live outside its startup cleanup namespace.
+
+The single foreground writer inserts a new key on p's partition and
+pins H=3. The worker code borrows that effect, builds a fresh L0 off
+the working manifest, and preserves both inherited partitions. A later
+foreground change to c reaches sequence 4. This test intentionally syncs
+the ordinary foreground WAL as a control. Production serving must avoid
+both its payload and metadata. The test disables automatic log flushing,
+background table and log maintenance, and live compaction. Table sources
+and the completed output are opened with the fixture's immutable guards.
+
+The installer syncs and reopens the candidate, verifies its values and
+flush floor and loads the fresh file against the existing live TableMgr.
+It pins a snapshot after that load because TableFile::updateSnapshot
+also invalidates the cached directory. A separate thread starts an
+ordinary prefix query on p and parks inside its table callback.
+
+1. Check the parent and witness. Sync and rename the selector, then sync
+   its directory. The selected root is the sole recovery source. On any
+   later failed handoff stop serving and reopen it. The fixture exercises
+   the successful handoff only.
+2. Hold L0Lock and change the previous normal to compact source in the
+   live manifest. TableManifest::getTablesByHash includes both statuses.
+   In this intermediate state verify the live log has no p, and read p,
+   the new key and the suffix through normal point queries. The foreground
+   log still covers every new effect. No file has been removed.
+3. Attach the prepared normal via TableManifest::addTableFile. It locks
+   directoryLock and invalidates latestDirectory. Verify that an existing
+   pin still has two images and a new pin has three. Let the original
+   prefix callback finish. A raw manifest pointer swap would be unsafe
+   because ordinary point and prefix readers do not take directoryLock
+   and the old manifest destructor deletes its table objects.
+4. Retire only through sequence 3 with the existing purge-only path.
+   Verify that the new key now misses in LogMgr and succeeds in the
+   ordinary DB lookup. Check the later effect directly at log sequence 4,
+   both earlier snapshot views, and a subsequent write at sequence 5.
+   Release pins, close the DB, remove the working directory, and reopen
+   both recovery inventories independently with their original floors.
+
+This is an additive, single-partition publication under a serialized
+installer. It keeps the existing live manifest and all its table objects.
+The disposable working manifest is never a restart target. This proof
+does not establish atomic multi-partition publication, reclamation of
+replaced runs, production WAL bypass, concurrent compaction, or replay
+of the foreground suffix after restart.
