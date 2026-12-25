@@ -526,13 +526,6 @@ Status MemTable::updateMaxSeqNum(const uint64_t seq_num) {
     return Status();
 }
 
-MemTable::RecNode* MemTable::findRecNode(Record* rec) {
-    RecNode query(&rec->kv.key);
-    skiplist_node* cursor = skiplist_find_append_only(idxByKey, &query.snode);
-    RecNode* existing = _get_entry(cursor, RecNode, snode);
-    return existing;
-}
-
 void MemTable::addToByKeyIndex(Record* rec) {
     // Prepare the first version before publishing a new key or tombstone.
     RecNode* rec_node = new RecNode(rec->kv.key);

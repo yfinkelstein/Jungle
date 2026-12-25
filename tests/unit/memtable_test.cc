@@ -27,6 +27,18 @@ limitations under the License.
 
 #include "test_common.h"
 
+namespace jungle {
+
+/** Borrow a stored key for single-threaded inspection or deliberate teardown corruption.
+ * Return null on a miss. The fixture must release the pin before destroying the table. */
+auto pinMemTableTestKey(MemTable& table, const SizedBuf& key) {
+    MemTable::RecNode query(&key);
+    auto* cursor = skiplist_find_append_only(table.idxByKey, &query.snode);
+    return cursor ? _get_entry(cursor, MemTable::RecNode, snode) : nullptr;
+}
+
+} // namespace jungle
+
 using namespace jungle;
 
 int memtable_key_itr_test() {
@@ -65,7 +77,7 @@ int memtable_key_itr_test() {
         CHK_EQ(SizedBuf(valbuf), rec_out.kv.value);
 
         // The version appends must leave no pin behind. This lookup holds the only one.
-        auto* node = mt.findRecNode(&rec[ii]);
+        auto* node = pinMemTableTestKey(mt, key);
         CHK_NONNULL(node);
         CHK_EQ(1u, static_cast<unsigned>(node->snode.ref_count));
         CHK_EQ(1 + (num - ii - 1) / modulo, node->recList->size());
@@ -440,9 +452,7 @@ int memtable_corrupted_index_teardown_test(bool corrupt_key) {
         uint8_t keybuf[8] = {0, 0, 0, 0, 0, 0, 0, 0};
         keybuf[6] = (target >> 8) & 0xff;
         keybuf[7] = target & 0xff;
-        Record query;
-        query.kv.key = SizedBuf(8, keybuf);
-        auto* node = mt->findRecNode(&query);
+        auto* node = pinMemTableTestKey(*mt, SizedBuf(8, keybuf));
         CHK_NONNULL(node);
         if (corrupt_key) {
             memset(node->key.data, 0x0, node->key.size);

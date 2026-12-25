@@ -34,6 +34,8 @@ namespace jungle {
 class LogFile;
 class MemTable {
     friend class LogFile;
+    /** Only the teardown and reference-count tests inspect the private key index. */
+    friend auto pinMemTableTestKey(MemTable& table, const SizedBuf& key);
 private:
     struct RecNode;
 
@@ -48,7 +50,6 @@ public:
 
     Status assignSeqNum(Record& rec_local);
     Status updateMaxSeqNum(const uint64_t seq_num);
-    RecNode* findRecNode(Record* rec);
     void addToByKeyIndex(Record* rec);
     Status addToBySeqIndex(Record* rec, Record*& prev_rec_out);
     Status putNewRecord(const Record& rec);
