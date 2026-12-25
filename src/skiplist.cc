@@ -313,7 +313,8 @@ static inline skiplist_node* _sl_next(skiplist_raw* slist,
             _sl_read_unlock_an(cur_node);
             return NULL;
         }
-        ATM_LOAD(cur_node->next[layer], next_node);
+        // An insertion can transfer this pin directly to an append-only reader.
+        next_node = ATM_LOAD_PUBLISHED_LINK(cur_node->next[layer]);
         // Increase ref count of `next_node`:
         // now `next_node` is not destroyable.
 
@@ -353,7 +354,7 @@ static inline skiplist_node* _sl_next(skiplist_raw* slist,
                 next_node = NULL;
                 break;
             }
-            ATM_LOAD(temp->next[layer], next_node);
+            next_node = ATM_LOAD_PUBLISHED_LINK(temp->next[layer]);
             ATM_FETCH_ADD(next_node->ref_count, 1);
             nodes[num_nodes++] = temp;
             __SLD_ASSERT(next_node->top_layer >= layer);
@@ -406,9 +407,12 @@ static inline bool _sl_valid_prev_next(skiplist_node *prev,
     return _sl_valid_node(prev) && _sl_valid_node(next);
 }
 
+/** On a rejected duplicate, transfer the search reference if requested. Otherwise
+ * release it here as for all ordinary inserts. */
 static inline int _skiplist_insert(skiplist_raw *slist,
                                    skiplist_node *node,
-                                   bool no_dup)
+                                   bool no_dup,
+                                   skiplist_node** duplicate)
 {
     __SLD_(
         thread_local std::thread::id tid = std::this_thread::get_id();
@@ -461,18 +465,17 @@ insert_retry:
                 cur_node = next_node;
                 ATM_FETCH_SUB(temp->ref_count, 1);
                 continue;
-            } else {
-                // otherwise: cur_node < node <= next_node
-                ATM_FETCH_SUB(next_node->ref_count, 1);
             }
 
             if (no_dup && cmp == 0) {
-                // Duplicate key is not allowed.
+                if (duplicate) *duplicate = next_node;
+                else ATM_FETCH_SUB(next_node->ref_count, 1);
                 _sl_clr_flags(prevs, cur_layer+1, top_layer);
                 ATM_FETCH_SUB(cur_node->ref_count, 1);
                 return -1;
             }
 
+            ATM_FETCH_SUB(next_node->ref_count, 1);
             if (cur_layer <= top_layer) {
                 prevs[cur_layer] = cur_node;
                 nexts[cur_layer] = next_node;
@@ -585,13 +588,22 @@ insert_retry:
 int skiplist_insert(skiplist_raw *slist,
                     skiplist_node *node)
 {
-    return _skiplist_insert(slist, node, false);
+    return _skiplist_insert(slist, node, false, NULL);
 }
 
 int skiplist_insert_nodup(skiplist_raw *slist,
                           skiplist_node *node)
 {
-    return _skiplist_insert(slist, node, true);
+    return _skiplist_insert(slist, node, true, NULL);
+}
+
+/** Reuse the exact comparison match while its append-only list remains alive. */
+skiplist_node* skiplist_insert_or_get_append_only(skiplist_raw* slist,
+                                                   skiplist_node* node)
+{
+    skiplist_node* duplicate = NULL;
+    _skiplist_insert(slist, node, true, &duplicate);
+    return duplicate;
 }
 
 typedef enum {

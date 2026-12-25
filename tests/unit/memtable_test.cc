@@ -63,6 +63,13 @@ int memtable_key_itr_test() {
         Record rec_out;
         CHK_Z(mt.getRecordByKey(NOT_INITIALIZED, key, rec_out, false, false));
         CHK_EQ(SizedBuf(valbuf), rec_out.kv.value);
+
+        // The version appends must leave no pin behind. This lookup holds the only one.
+        auto* node = mt.findRecNode(&rec[ii]);
+        CHK_NONNULL(node);
+        CHK_EQ(1u, static_cast<unsigned>(node->snode.ref_count));
+        CHK_EQ(1 + (num - ii - 1) / modulo, node->recList->size());
+        skiplist_release_node(&node->snode);
     }
 
     MemTable::Iterator m_itr;

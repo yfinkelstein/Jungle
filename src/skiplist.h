@@ -109,6 +109,12 @@ int skiplist_insert(skiplist_raw* slist,
 int skiplist_insert_nodup(skiplist_raw *slist,
                           skiplist_node *node);
 
+/** Append-only lists only. Return NULL on insertion, otherwise return the matching
+ * node with one reference for the caller to release. The rejected candidate stays
+ * unlinked and belongs to the caller. */
+skiplist_node* skiplist_insert_or_get_append_only(skiplist_raw* slist,
+                                                   skiplist_node* node);
+
 skiplist_node* skiplist_find(skiplist_raw* slist,
                              skiplist_node* query);
 skiplist_node* skiplist_find_smaller_or_equal(skiplist_raw* slist,

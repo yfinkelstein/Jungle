@@ -534,35 +534,28 @@ MemTable::RecNode* MemTable::findRecNode(Record* rec) {
 }
 
 void MemTable::addToByKeyIndex(Record* rec) {
-    RecNode* existing_node = nullptr;
-
-    // Try non-duplicate insert first.
-
-    // Create a RecNode as a wrapper
-    // both for insertion and deletion (tombstone).
+    // Prepare the first version before publishing a new key or tombstone.
     RecNode* rec_node = new RecNode(rec->kv.key);
     {
         mGuard l(rec_node->recListLock);
         rec_node->recList->push_back(rec);
     }
 
-    int ret = skiplist_insert_nodup(idxByKey, &rec_node->snode);
-    if (ret == 0) {
+    auto* duplicate = skiplist_insert_or_get_append_only(idxByKey, &rec_node->snode);
+    if (!duplicate) {
         uint64_t hash_pair[2];
         get_hash_pair(logFile->logMgr->getDbConfig(), rec->kv.key, false, hash_pair);
         bfByKey->set(hash_pair);
         return;
-    } else {
-        // Already exist, re-find.
-        delete rec_node;
-        existing_node = findRecNode(rec);
-        assert(existing_node);
     }
 
-    // Existing key RecNode: just push back.
-    mGuard l(existing_node->recListLock);
-    existing_node->recList->push_back(rec);
-    skiplist_release_node(&existing_node->snode);
+    delete rec_node;
+    auto* existing = _get_entry(duplicate, RecNode, snode);
+    {
+        mGuard l(existing->recListLock);
+        existing->recList->push_back(rec);
+    }
+    skiplist_release_node(duplicate);
 }
 
 Status MemTable::addToBySeqIndex(Record* rec, Record*& prev_rec_out) {
