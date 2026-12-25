@@ -168,3 +168,43 @@ static void resident_pair_test() {
     inventory_phase(Phase::PairRecover);
     require(predecessor_bytes() == before, "modified shared pair");
 }
+
+/** Test-only bridge. The caller owns a private directory, supplies a verified
+ * projection of its retained WAL, and serializes all phases. Echo its opaque
+ * origin beside each checked local floor so a mixed pair cannot be admitted.
+ * Only the external verifier may request selection after checking both files. */
+static void external_pair(const string& phase, const fs::path& root) {
+    fs::current_path(root);
+    resident_case = true;
+    if (phase == "seed") {
+        require(fs::create_directory("base"), "external seed");
+        inventory_phase(Phase::PairSeed);
+        persist("base");
+        write_file("CURRENT", "2");
+        persist(".");
+        return;
+    }
+    frozen = true;
+    if (phase == "recover") return inventory_phase(Phase::PairRecover);
+    require(position("CURRENT") == 2, "stale parent");
+    if (phase == "split") return inventory_phase(Phase::PairSplit);
+    if (phase == "prepare") {
+        inventory_phase(Phase::PairPrepared);
+        std::ifstream input("origin");
+        string origin;
+        require(bool(std::getline(input, origin)) && !origin.empty(), "missing external origin");
+        Image docs, lsi;
+        replay(0, 3, nullptr, nullptr, docs, lsi);
+        write_file("next/docs/cut", origin + " docs " + std::to_string(docs.floor));
+        write_file("next/lsi/cut", origin + " lsi " + std::to_string(lsi.floor));
+        persist("next");
+        return;
+    }
+    require(phase == "select", "unknown external phase");
+    jungle::GlobalConfig config;
+    config.numCompactorThreads = config.numFlusherThreads = 0;
+    check(jungle::init(config), "init external selector");
+    inspect_pair(3, false);
+    check(jungle::shutdown(), "shutdown external selector");
+    require(select_inventory(), "external selection failed");
+}

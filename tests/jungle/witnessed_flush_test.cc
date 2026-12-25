@@ -557,6 +557,12 @@ static void delta_test() {
  * independently from both old and new verified cuts to the same witness. */
 int main(int argc, char** argv) {
     try {
+#ifdef BOUNDED_INVENTORY
+        if (argc == 4 && string(argv[1]) == "--external-pair") {
+            external_pair(argv[2], argv[3]);
+            return 0;
+        }
+#endif
         const auto original = fs::current_path();
         char root[] = "witnessed-flush-XXXXXX";
         require(mkdtemp(root) != nullptr, "mkdtemp");
