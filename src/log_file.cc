@@ -90,6 +90,7 @@ std::string LogFile::getLogFileName(const std::string& path,
 }
 
 Status LogFile::openFHandle() {
+    if (logMgr->isResident()) return Status::WRITE_VIOLATION;
     Status s;
     EP( fOps->open(&fHandle, filename.c_str()) );
     _log_debug(myLog, "open file %s handle %p",
@@ -164,6 +165,7 @@ Status LogFile::create(const std::string& _filename,
 
 /** Retry from an empty file after any partial header. No manifest may yet reference this number. */
 Status LogFile::ensureHeader() {
+    if (logMgr->isResident()) return Status::WRITE_VIOLATION;
     if (!pendingHeader) return Status();
     Status s;
     if (fHandle) {
@@ -871,7 +873,7 @@ Status LogFile::destroySelf() {
         fHandle = nullptr;
     }
 
-    if (fOps->exist(filename.c_str())) {
+    if (!logMgr->isResident() && fOps->exist(filename.c_str())) {
         // Instead removing it immediately,
         // put it into remove list.
         DBMgr* dbm = DBMgr::getWithoutInit();
