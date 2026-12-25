@@ -15,6 +15,7 @@ limitations under the License.
 **************************************************************************/
 
 #include "jungle_test_common.h"
+#include "log_mgr.h"
 
 #include <algorithm>
 #include <chrono>
@@ -63,7 +64,7 @@ static bool manifest_fd(int fd, bool backup = false) {
 }
 
 /** Select a single table-stage failure in the isolated synchronous flush below. */
-enum class TableFault { None, Gather, WorkerBloom, InlineBloom, Commit, Manifest, Backup };
+enum class TableFault { None, Gather, WorkerBloom, ArrayBloom, InlineBloom, Commit, Manifest, Backup };
 /** All table writers see the injected fault until flushLogs has joined them. */
 static std::atomic<TableFault> table_fault{TableFault::None};
 /** Distinguish the inline partition from its leased peer. */
@@ -154,6 +155,151 @@ extern "C" int ftruncate(int fd, off_t length) {
 
 namespace sync_and_flush_test {
 
+/** The same individual writes, direct table cuts and WAL barriers run on both
+ * representations. The old snapshot pins all versions across growth and retirement. */
+int append_sequence_test(bool array) {
+    using namespace jungle;
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    global.numTableWriters = 1;
+    CHK_Z(jungle::init(global));
+    DBConfig config;
+    config.maxEntriesInLogFile = 513;
+    config.deferRotationManifestForExternalRedo = true;
+    config.numL0Partitions = 2;
+    config.maxParallelWritesPerJob = 2;
+    config.bloomFilterBitsPerUnit = 10;
+    DB* db = nullptr;
+    if (array) {
+        config.logSectionOnly = true;
+        CHK_EQ(Status::INVALID_CONFIG, LogMgr::openFreshArray(&db, path, config).getValue());
+        config.logSectionOnly = false;
+        config.allowOverwriteSeqNum = true;
+        CHK_EQ(Status::INVALID_CONFIG, LogMgr::openFreshArray(&db, path, config).getValue());
+        config.allowOverwriteSeqNum = false;
+        config.maxEntriesInLogFile = 1u << 30;
+        CHK_EQ(Status::INVALID_CONFIG, LogMgr::openFreshArray(&db, path, config).getValue());
+        config.maxEntriesInLogFile = 513;
+    }
+    CHK_Z(array ? LogMgr::openFreshArray(&db, path, config) : DB::open(&db, path, config));
+    FlushOptions direct;
+    direct.beyondLastSync = true;
+    CHK_EQ(Status::LOG_NOT_SYNCED, db->flushLogs(direct).getValue());
+    CHK_Z(db->setSN(10, KV("doc", "old")));
+    CHK_Z(db->setSN(20, KV("red/doc", "old-index")));
+    DB* snap = nullptr;
+    CHK_Z(db->openSnapshot(&snap));
+    if (array) {
+        DB* alias = nullptr;
+        CHK_EQ(Status::INVALID_MODE, DB::open(&alias, path, config).getValue());
+        CHK_EQ(Status::INVALID_MODE, db->discardDirty(10).getValue());
+        CHK_EQ(Status::INVALID_MODE, db->rollback(10).getValue());
+        Record command(Record::COMMAND);
+        CHK_EQ(Status::INVALID_MODE, db->setRecord(command).getValue());
+        CHK_EQ(Status::INVALID_MODE, db->setRecordBatch({command}).getValue());
+        Record rec;
+        CHK_EQ(Status::SEQINDEX_UNAVAILABLE, db->getRecord(10, rec).getValue());
+        CHK_EQ(Status::SEQINDEX_UNAVAILABLE, snap->getRecord(10, rec).getValue());
+        Iterator seq;
+        CHK_EQ(Status::SEQINDEX_UNAVAILABLE, seq.initSN(db).getValue());
+    } else {
+        Record rec;
+        Record::Holder hold(rec);
+        CHK_Z(db->getRecord(10, rec));
+    }
+    Record effect(Record::DELETION);
+    effect.kv.key = SizedBuf("red/doc");
+    CHK_Z(db->setRecordByKey(effect));
+    effect.type = Record::INSERTION;
+    effect.kv = KV("doc", "new");
+    CHK_Z(db->setRecordByKey(effect));
+    CHK_Z(db->flushLogs(direct, 20));
+    uint64_t boundary = 0;
+    CHK_Z(db->getLastFlushedSeqNum(boundary));
+    CHK_EQ(20u, boundary);
+
+    /** Read only the pinned prefix while the writer grows chunks and rotates. */
+    const auto verify_old = [snap]() -> int {
+        SizedBuf doc, index;
+        SizedBuf::Holder hd(doc), hi(index);
+        CHK_Z(snap->get("doc", doc));
+        CHK_Z(snap->get("red/doc", index));
+        CHK_EQ(std::string("old"), doc.toString());
+        CHK_EQ(std::string("old-index"), index.toString());
+        return 0;
+    };
+    /** A real asynchronous reader shares the view, never the active index cursor. */
+    auto reads = std::async(std::launch::async, [verify_old]() -> int {
+        for (size_t i = 0; i < 500; ++i) {
+            if (verify_old()) return -1;
+        }
+        return 0;
+    });
+    for (size_t i = 0; i < 509; ++i) {
+        CHK_Z(db->set(KV("doc", std::to_string(i))));
+    }
+    CHK_Z(reads.get());
+    if (array) {
+        CHK_EQ(Status::INVALID_SEQNUM, db->setSN(20, KV("doc", "bad")).getValue());
+    }
+    CHK_Z(db->set(KV("blue/doc", "index")));
+    DBStats stats;
+    CHK_Z(db->getStats(stats));
+    CHK_EQ(1u, stats.maxLogIndex);
+    CHK_Z(db->flushLogs(direct));
+    CHK_Z(db->getLastFlushedSeqNum(boundary));
+    CHK_EQ(532u, boundary);
+    CHK_Z(verify_old());
+    if (array) {
+        Record by_seq;
+        CHK_EQ(Status::SEQINDEX_UNAVAILABLE, db->getRecord(21, by_seq).getValue());
+        CHK_TRUE(db->readColdLog(10, 532).empty());
+    }
+    Iterator keys;
+    CHK_Z(keys.init(snap));
+    Record old;
+    Record::Holder hold_old(old);
+    CHK_Z(keys.get(old));
+    CHK_EQ(std::string("doc"), old.kv.key.toString());
+    CHK_EQ(std::string("old"), old.kv.value.toString());
+    CHK_Z(keys.close());
+    CHK_Z(DB::close(snap));
+
+    // WAL sync, checkpoint, and dirty close must still enumerate unflushed slots.
+    CHK_Z(db->setSN(700, KV("wal", "synced")));
+    CHK_Z(db->checkpoint(boundary));
+    CHK_EQ(700u, boundary);
+    CHK_Z(db->set(KV("dirty", "close")));
+    CHK_Z(DB::close(db));
+    CHK_EQ(Status::ALREADY_EXIST, LogMgr::openFreshArray(&db, path, config).getValue());
+    CHK_Z(DB::open(&db, path, config));
+    CHK_Z(db->getMaxSeqNum(boundary));
+    CHK_EQ(701u, boundary);
+    for (auto key : {"doc", "blue/doc", "wal", "dirty"}) {
+        SizedBuf value;
+        SizedBuf::Holder hold(value);
+        CHK_Z(db->get(key, value));
+        const std::string name(key);
+        CHK_EQ(std::string(name == "doc" ? "508" : name == "blue/doc" ? "index" :
+                           name == "wal" ? "synced" : "close"), value.toString());
+    }
+    Record tombstone;
+    Record::Holder hold_deleted(tombstone);
+    CHK_Z(db->getRecordByKey("red/doc", tombstone, true));
+    CHK_TRUE(tombstone.isDel());
+    CHK_EQ(21u, tombstone.seqNum);
+    Record dirty;
+    Record::Holder hold_dirty(dirty);
+    CHK_Z(db->getRecord(701, dirty));
+    CHK_Z(DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 #ifdef __linux__
 /** A missing lower range must never fall through to retiring all later logs.
  * An upper bound past the tail still flushes the available prefix. */
@@ -203,7 +349,9 @@ int table_flush_failure_test(TableFault fault) {
     config.bloomFilterBitsPerUnit = 10;
     config.deferRotationManifestForExternalRedo = true;
     jungle::DB* db = nullptr;
-    CHK_Z(jungle::DB::open(&db, path, config));
+    CHK_Z(fault == TableFault::ArrayBloom
+              ? jungle::LogMgr::openFreshArray(&db, path, config)
+              : jungle::DB::open(&db, path, config));
     CHK_Z(db->set(jungle::KV("a", "old")));
     CHK_Z(db->set(jungle::KV("b", "old")));
     CHK_Z(db->sync(true));
@@ -1518,8 +1666,10 @@ using namespace sync_and_flush_test;
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
 
-    //ts.options.printTestMessage = true;
+    ts.doTest("append sequence control", append_sequence_test, false);
+    ts.doTest("append sequence array", append_sequence_test, true);
 #ifdef __linux__
+    ts.doTest("append sequence failed retry", table_flush_failure_test, TableFault::ArrayBloom);
     ts.doTest("table flush sparse range", table_flush_sparse_range_test);
     ts.doTest("table flush gather failure", table_flush_failure_test, TableFault::Gather);
     ts.doTest("table flush worker commit failure", table_flush_failure_test, TableFault::Commit);

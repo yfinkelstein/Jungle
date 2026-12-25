@@ -38,7 +38,8 @@ private:
     struct RecNode;
 
 public:
-    MemTable(const LogFile* log_file);
+    /** Only newly created logs may opt into the array. Reloads rebuild the ordinary index. */
+    MemTable(const LogFile* log_file, bool append_array = false);
     ~MemTable();
 
     static int cmpKey(skiplist_node *a, skiplist_node *b, void *aux);
@@ -115,7 +116,7 @@ public:
 
     void setLogger(SimpleLogger* logger) { myLog = logger; }
 
-    bool isIncreasingOrder() const { return increasingOrder; }
+    bool isIncreasingOrder() const { return increasingOrder.load(std::memory_order_relaxed); }
 
     // Size of memory table in bytes
     uint64_t size() const { return bytesSize.load(); }
@@ -243,8 +244,15 @@ private:
     // Atomic counter for byte size of whole memtable
     std::atomic<uint64_t> bytesSize;
 
+    /** Owns append-only record pointers for the fresh-store experiment. */
+    struct SequenceArray;
+    /** Borrow a bounded sequence range for a pinned flush or sync. */
+    struct SequenceScan;
+    /** Null for ordinary memtables. Exactly one sequence representation owns the records. */
+    SequenceArray* sequenceArray = nullptr;
+
     // Index by sequence number.
-    skiplist_raw* idxBySeq;
+    skiplist_raw* idxBySeq = nullptr;
 
     // Index by key.
     // Nodes are never erased until the destructor,
@@ -270,7 +278,8 @@ private:
     Record* lastInsertedRec;
 
     // `true` if all records have been inserted in key order.
-    bool increasingOrder;
+    /** Advisory key-order hint shared with a concurrently gathering flush. */
+    std::atomic<bool> increasingOrder;
 
     SimpleLogger* myLog;
 };

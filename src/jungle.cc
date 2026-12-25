@@ -53,6 +53,13 @@ Status DB::open(DB** ptr_out,
                 const std::string& path,
                 const DBConfig& db_config)
 {
+    return openInternal(ptr_out, path, db_config, false);
+}
+
+/** Reject existing stores and incompatible modes before constructing an experimental manager. */
+Status DB::openInternal(DB** ptr_out, const std::string& path, const DBConfig& db_config,
+                        bool append_array)
+{
     if (!ptr_out || path.empty() || !db_config.isValid()) {
         return Status::INVALID_PARAMETERS;
     }
@@ -65,10 +72,24 @@ Status DB::open(DB** ptr_out,
 
     Status s;
 
+    if (append_array) {
+        *ptr_out = nullptr;
+        if (db_config.logSectionOnly || db_config.readOnly || db_config.allowOverwriteSeqNum ||
+            !db_config.maxEntriesInLogFile || db_config.maxEntriesInLogFile > (1u << 20) ||
+            !db_config.customManifestPath.empty()) {
+            return Status::INVALID_CONFIG;
+        }
+        FileOpsPosix files;
+        if (files.exist(path)) return Status::ALREADY_EXIST;
+    }
     DBMgr* db_mgr = DBMgr::get();
     std::string empty_kvs_name;
     DB* db = db_mgr->openExisting(path, empty_kvs_name);
     if (db) {
+        if (append_array || db->p->logMgr->usesAppendArray()) {
+            DB::close(db);
+            return Status::INVALID_MODE;
+        }
         _log_info(db->p->myLog, "Open existing DB %s %p", path.c_str(), db);
         *ptr_out = db;
         return Status();
@@ -147,6 +168,7 @@ Status DB::open(DB** ptr_out,
     // Init log manager.
     // It will manage log-manifest and log files.
     LogMgrOptions log_mgr_opt;
+    log_mgr_opt.appendArray = append_array;
     log_mgr_opt.fOps = db->p->fOps;
     log_mgr_opt.fDirectOps = db->p->fDirectOps;
     log_mgr_opt.path = db->p->path;
@@ -178,6 +200,10 @@ Status DB::open(DB** ptr_out,
         db->p->destroy();
         delete db;
         db = db_mgr->openExisting(path, empty_kvs_name);
+        if (db && (append_array || db->p->logMgr->usesAppendArray())) {
+            DB::close(db);
+            return Status::INVALID_MODE;
+        }
     }
 
     *ptr_out = db;
@@ -491,6 +517,7 @@ Status DB::syncNoWait(bool call_fsync) {
 Status DB::discardDirty(uint64_t seq_num_begin) {
     Status s;
     EP( p->checkHandleValidity(DBInternal::OPTYPE_FLUSH) );
+    if (p->logMgr->usesAppendArray()) return Status::INVALID_MODE;
     s = p->logMgr->discardDirty(seq_num_begin);
     return s;
 }
@@ -728,6 +755,7 @@ DB::ColdLog DB::readColdLog(uint64_t first, uint64_t last) {
 Status DB::getRecord(const uint64_t seq_num, Record& rec_out) {
     Status s;
     EP( p->checkHandleValidity() );
+    if (p->logMgr->usesAppendArray()) return Status::SEQINDEX_UNAVAILABLE;
     if (!seq_num || !valid_number(seq_num)) return Status::INVALID_SEQNUM;
 
     if (sn) {

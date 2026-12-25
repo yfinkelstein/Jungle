@@ -708,6 +708,9 @@ public:
     std::string getPath() const;
 
 private:
+    /** Shared open implementation. Only the private serving experiment may request an array. */
+    static Status openInternal(DB** out, const std::string& path, const DBConfig& config,
+                               bool append_array);
     DB();
     DB(DB* _parent, uint64_t last_flush, uint64_t checkpoint);
     ~DB();
