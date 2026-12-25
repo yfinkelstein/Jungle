@@ -61,6 +61,53 @@ std::string LogMgr::getManifestFilename() const {
     return m_filename;
 }
 
+/**
+ * Seed a resident range above the selected partition receipt. A floor is
+ * metadata only, never a synthetic record. No filename or file ops are
+ * installed and no stale-file scan, registration or reclaimer is started.
+ */
+Status LogMgr::initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through) {
+    if (mani) return Status::ALREADY_INITIALIZED;
+    const DBConfig* cfg = tables.getDbConfig();
+    if (parentDb || tables.getParentDb() || !cfg || !cfg->deferRegularRotation() ||
+        cfg->readOnly || cfg->allowOverwriteSeqNum || cfg->autoLogFlush ||
+        cfg->directIoOpt.enabled || !cfg->customManifestPath.empty() ||
+        !valid_number(redo_through) || floor >= redo_through) {
+        return Status::INVALID_CONFIG;
+    }
+
+    // This cheap consistency check cannot replace the caller's validation
+    // of every partition. A newer partition could hide a missing older one.
+    uint64_t observed = 0;
+    Status s;
+    EP(tables.getLastSeqnum(observed));
+    if (observed != floor) return Status::INVALID_SEQNUM;
+
+    opt = LogMgrOptions();
+    opt.dbConfig = cfg;
+    auto inventory = std::make_unique<LogManifest>(this, nullptr, nullptr);
+    auto tail = std::make_unique<LogFile>(this);
+    uint64_t number;
+    EP(inventory->issueLogFileNumber(number));
+    tail->setLogger(myLog);
+    EP(tail->create("", nullptr, number, floor + 1, true));
+    if (floor) {
+        EP(tail->updateMaxSeqNum(floor));
+        EP(tail->setSyncedSeqNum(floor));
+        EP(tail->setFlushedSeqNum(floor));
+        if (tail->getFlushedSeqNum() != floor) return Status::INVALID_SEQNUM;
+        inventory->setLastSyncedLog(number);
+        inventory->setLastFlushedLog(number);
+    }
+    EP(inventory->addNewLogFile(number, tail.get(), floor + 1));
+    tail.release();
+    mani = inventory.release();
+    residentTables = &tables;
+    residentLimit = redo_through;
+    initialized = true;
+    return Status();
+}
+
 Status LogMgr::init(const LogMgrOptions& lm_opt) {
     if (mani) return Status::ALREADY_INITIALIZED;
 
@@ -228,6 +275,7 @@ void LogMgr::logMgrSettings() {
 }
 
 Status LogMgr::rollback(uint64_t seq_upto) {
+    if (isResident()) return Status::WRITE_VIOLATION;
     Status s;
 
     DBMgr* mgr = DBMgr::getWithoutInit();
@@ -335,6 +383,7 @@ Status LogMgr::rollback(uint64_t seq_upto) {
 }
 
 Status LogMgr::removeStaleFiles() {
+    if (isResident()) return Status::WRITE_VIOLATION;
     // Do nothing in read only mode.
     if (getDbConfig()->readOnly) return Status();
 
@@ -487,6 +536,7 @@ Status LogMgr::cloneManifest(DB* snap_handle,
                              const std::string& dst_path,
                              std::list<LogFileInfo*>*& log_file_list_out)
 {
+    if (isResident()) return Status::WRITE_VIOLATION;
     Status s;
     EP( openSnapshot(snap_handle, checkpoint, log_file_list_out) );
 
@@ -522,7 +572,7 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
         //   the max log file number is updated below.
 
         std::string l_filename =
-                LogFile::getLogFileName(opt.path, opt.prefixNum, new_log_num);
+                isResident() ? "" : LogFile::getLogFileName(opt.path, opt.prefixNum, new_log_num);
         auto l_new_file = std::make_unique<LogFile>(this);
         l_new_file->setLogger(myLog);
         // Log-only recovery removes empty tails after records. Regular LSM
@@ -533,7 +583,7 @@ Status LogMgr::addNewLogFile(LogFileInfoGuard& cur_log_file_info,
                                     ? last_seq + 1
                                     : (db_config->logSectionOnly ? 1 : 0);
         if (!valid_number(start_seqnum)) return Status::INVALID_SEQNUM;
-        const bool deferred = db_config->deferRegularRotation();
+        const bool deferred = isResident() || db_config->deferRegularRotation();
         s = l_new_file->create( l_filename,
                                 db_config->directIoOpt.enabled
                                     && FileOps::supportDirectIO()
@@ -657,6 +707,14 @@ Status LogMgr::setSN(const Record& rec) {
     // All writes will be serialized, except for throttling part.
     std::unique_lock<std::recursive_mutex> wm(writeMutex);
 
+    if (isResident()) {
+        if (!initialized || valid_number(rec.seqNum)) return Status::WRITE_VIOLATION;
+        uint64_t high = 0;
+        s = getMaxSeqNum(high);
+        if (!s && s != Status::LOG_NOT_EXIST) return s;
+        if (high >= residentLimit) return Status::INVALID_SEQNUM;
+    }
+
     // Get latest log file.
     LogFileInfo* lf_info = nullptr;
     do {
@@ -727,6 +785,7 @@ void LogMgr::unlockWriteMutex() {
  * any records visible.
  */
 Status LogMgr::setMulti(const std::list<Record>& batch) {
+    if (isResident()) return Status::WRITE_VIOLATION;
     Timer tt;
     Status s;
 
@@ -841,6 +900,7 @@ Status LogMgr::setMultiInternal(const std::list<Record>& batch,
                                 uint64_t& max_seq_out,
                                 bool rotate_if_full)
 {
+    if (isResident()) return Status::WRITE_VIOLATION;
     Status s;
     DBMgr* dbm = DBMgr::getWithoutInit();
 
@@ -1296,6 +1356,7 @@ Status LogMgr::syncNoWait(bool call_fsync) {
 }
 
 Status LogMgr::syncInternal(bool call_fsync) {
+    if (isResident()) return Status::WRITE_VIOLATION;
     Status s;
     uint64_t ln_from, ln_to;
 
@@ -1397,6 +1458,7 @@ Status LogMgr::syncInternal(bool call_fsync) {
 }
 
 Status LogMgr::discardDirty(uint64_t seq_begin) {
+    if (isResident()) return Status::WRITE_VIOLATION;
     // Return error in read-only mode.
     const DBConfig* db_config = getDbConfig();
     if (db_config->readOnly) return Status::WRITE_VIOLATION;
@@ -1449,6 +1511,13 @@ Status LogMgr::flush(const FlushOptions& options,
                      const uint64_t seq_num,
                      TableMgr* table_mgr)
 {
+    if (isResident()) {
+        // Only a quiesced, complete local cut may retire resident ranges.
+        uint64_t high = 0;
+        if (!initialized || table_mgr != residentTables || !options.beyondLastSync ||
+            options.purgeOnly || options.numFilesLimit || !getMaxSeqNum(high) ||
+            high != seq_num || high > residentLimit) return Status::INVALID_PARAMETERS;
+    }
     if (!seq_num) {
         // Zero sequence number is not allowed.
         return Status::INVALID_SEQNUM;
@@ -1567,7 +1636,7 @@ Status LogMgr::flush(const FlushOptions& options,
 
     // A direct table flush can outrun sync. Materialize the file that
     // survives retirement before advancing its durable sequence bounds.
-    if (deferred && options.beyondLastSync) {
+    if (deferred && !isResident() && options.beyondLastSync) {
         LogFileInfoGuard tail(mani->getLogFileInfoP(ln_to));
         if (tail.empty() || tail->isRemoved()) return Status::LOG_FILE_NOT_FOUND;
         EP( tail->file->ensureHeader() );
@@ -1602,7 +1671,7 @@ Status LogMgr::flush(const FlushOptions& options,
         if (increasing_order) {
             _log_info( myLog, "INCREASING ORDER, set sequantial loading flag" );
         }
-        parentDb->p->flags.seqLoading = increasing_order;
+        if (parentDb) parentDb->p->flags.seqLoading = increasing_order;
 
         if (records.size()) {
 #if 0
@@ -1697,8 +1766,11 @@ Status LogMgr::flush(const FlushOptions& options,
         _log_info(myLog, "Removed log file %ld.", ii);
     }
 
-    // Store log & table manifest file.
-    EP( mani->store(true) );
+    // Resident coverage belongs only to this private candidate. Its owner
+    // still has to publish a complete, validated partition receipt.
+    if (!isResident()) {
+        EP( mani->store(true) );
+    }
     _log_debug(myLog, "Updated log manifest file.");
 
     if (num_records_flushed) {
@@ -1870,6 +1942,7 @@ Status LogMgr::doBackgroundLogReclaimIfNecessary() {
 }
 
 Status LogMgr::checkpoint(uint64_t& seq_num_out, bool call_fsync) {
+    if (isResident()) return Status::WRITE_VIOLATION;
     Status s;
     uint64_t log_file_num = 0;
 
@@ -2192,6 +2265,14 @@ bool LogMgr::checkTimeToFlush(const GlobalConfig& config) {
 
 Status LogMgr::close() {
     if (!initialized) return Status();
+    if (isResident()) {
+        // Close is a discard, never a durability acknowledgement. The single
+        // owner must have retained external redo for every admitted effect.
+        uint64_t high = 0;
+        Status s = getMaxSeqNum(high);
+        if (!s && s != Status::LOG_NOT_EXIST) return s;
+        if (high > residentLimit) return Status::INVALID_SEQNUM;
+    }
 
     // If sync() or flush() is running,
     // wait until they finish their jobs.
@@ -2222,13 +2303,13 @@ Status LogMgr::close() {
     //   that no other thread is working on sync or flush.
     //   Otherwise, it may write incomplete data to the manifest file,
     //   which may cause data corruption.
-    if (!db_config->readOnly) {
+    if (!db_config->readOnly && !isResident()) {
         // Last sync before close (not in read-only mode).
         needSkippedManiSync = true;
         syncInternal(true);
         _log_info(myLog, "Last sync done");
     } else {
-        _log_info(myLog, "read-only mode: skip the last sync");
+        _log_info(myLog, "read-only or resident mode: skip the last sync");
     }
 
     OpSemaWrapper op_reclaim(&reclaimSema, db_config->serializeMultiThreadedLogFlush);
@@ -2247,6 +2328,7 @@ Status LogMgr::close() {
 }
 
 Status LogMgr::syncSeqnum(TableMgr* t_mgr) {
+    if (isResident()) return Status::WRITE_VIOLATION;
     // WARNING:
     //   This function will be called on opening DB only,
     //   assuming that the DB is NOT activated yet.

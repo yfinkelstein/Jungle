@@ -143,6 +143,17 @@ public:
 
     Status init(const LogMgrOptions& lm_opt);
 
+    /**
+     * Install a fresh, pathless log over caller-verified private tables.
+     * The single owner keeps the table manager and config alive and stable,
+     * excludes concurrent maintenance and retains external redo through the
+     * supplied local sequence ceiling. This never opens a DB or reads a WAL.
+     */
+    Status initResident(TableMgr& tables, uint64_t floor, uint64_t redo_through);
+
+    /** True only for the standalone, externally replayable memtable owner. */
+    bool isResident() const { return residentTables != nullptr; }
+
     void logMgrSettings();
 
     Status rollback(uint64_t seq_upto);
@@ -401,6 +412,10 @@ protected:
     DB* parentDb;
 
     std::atomic<bool> initialized;
+    /** Non-owning binding to the private staging tables, never a DB handle. */
+    TableMgr* residentTables = nullptr;
+    /** Inclusive local effect bound vouched for by the external redo owner. */
+    uint64_t residentLimit = 0;
     LogMgrOptions opt;
     LogManifest* mani;
 
