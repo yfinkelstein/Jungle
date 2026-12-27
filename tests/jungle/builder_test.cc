@@ -278,6 +278,71 @@ int build_an_empty_db_test() {
     return 0;
 }
 
+/**
+ * Build in key order with an older last row. Reopen twice before writing:
+ * the first log starts above every table sequence, so a latest snapshot
+ * must use the flushed table prefix alone. Let Jungle allocate the next ID.
+ */
+int builder_table_prefix_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    TestSuite::mkdir(path);
+    jungle::GlobalConfig global;
+    global.numFlusherThreads = 0;
+    global.numCompactorThreads = 0;
+    CHK_Z(jungle::init(global));
+    jungle::DBConfig config;
+    jungle::builder::Builder builder;
+    CHK_Z(builder.init(path, config));
+    const char* keys[] = {"10", "40", "50"};
+    const uint64_t sequences[] = {5, 3, 4};
+    for (size_t i = 0; i < 3; ++i) {
+        jungle::Record row;
+        row.kv.key = jungle::SizedBuf(keys[i]);
+        row.kv.value = jungle::SizedBuf(keys[i]);
+        row.seqNum = sequences[i];
+        CHK_Z(builder.set(row));
+    }
+    CHK_Z(builder.commit());
+    CHK_Z(builder.close());
+    for (int pass = 0; pass < 2; ++pass) {
+        jungle::DB* db = nullptr;
+        CHK_Z(jungle::DB::open(&db, path, config));
+        uint64_t high = 0;
+        CHK_Z(db->getMaxSeqNum(high));
+        CHK_EQ(5, high);
+        uint64_t flushed = 0;
+        CHK_Z(db->getLastFlushedSeqNum(flushed));
+        CHK_EQ(5, flushed);
+        jungle::DB* image = nullptr;
+        CHK_Z(db->openSnapshot(&image));
+        jungle::Iterator cursor;
+        CHK_Z(cursor.init(image));
+        for (size_t i = 0; i < 3; ++i) {
+            jungle::Record row;
+            jungle::Record::Holder release(row);
+            CHK_Z(cursor.get(row));
+            CHK_EQ(std::string(keys[i]), row.kv.key.toString());
+            CHK_EQ(sequences[i], row.seqNum);
+            if (i < 2) CHK_Z(cursor.next());
+        }
+        CHK_EQ(jungle::Status::OUT_OF_RANGE, cursor.next().getValue());
+        CHK_Z(cursor.close());
+        CHK_Z(jungle::DB::close(image));
+        if (pass) {
+            CHK_Z(db->set(jungle::KV("60", "next")));
+            jungle::Record row;
+            jungle::Record::Holder release(row);
+            CHK_Z(db->getRecordByKey("60", row));
+            CHK_EQ(6, row.seqNum);
+        }
+        CHK_Z(jungle::DB::close(db));
+    }
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 int builder_api_test(bool compression) {
     std::string path;
     TEST_SUITE_PREPARE_PATH(path);
@@ -363,6 +428,7 @@ int builder_api_test(bool compression) {
 
 int main(int argc, char** argv) {
     TestSuite ts(argc, argv);
+    ts.doTest("builder table prefix", builder_table_prefix_test);
     ts.doTest("build from table files test", build_from_table_files_test);
     ts.doTest("build an empty db test", build_an_empty_db_test);
     ts.doTest("builder api test", builder_api_test, TestRange<bool>({false, true}));

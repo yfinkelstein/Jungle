@@ -149,11 +149,11 @@ Status LogMgr::init(const LogMgrOptions& lm_opt) {
                           log_num,
                           opt.startSeqnum - 1));
         if (opt.startSeqnum > 1) {
-            // If start seqnum is given on the initialization,
-            // set sync/flush seqnum properly for the first log file.
+            // The builder has already materialized this prefix in tables.
+            // setFlushedSeqNum ignores a bound without a synced predecessor.
             l_file->updateMaxSeqNum(opt.startSeqnum - 1);
-            l_file->setFlushedSeqNum(opt.startSeqnum - 1);
             l_file->setSyncedSeqNum(opt.startSeqnum - 1);
+            l_file->setFlushedSeqNum(opt.startSeqnum - 1);
         }
         TC(mani->addNewLogFile(log_num, l_file, 1));
         needSkippedManiSync = true;
