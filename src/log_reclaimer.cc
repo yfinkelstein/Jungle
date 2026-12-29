@@ -61,7 +61,8 @@ void LogReclaimer::work() {
         skiplist_node* cursor = skiplist_begin(&dbm->dbMap);
         while (cursor) {
             DBWrap* dbwrap = _get_entry(cursor, DBWrap, snode);
-            if (dbwrap->db->p->dbConfig.logSectionOnly) {
+            // Only stores that can reload a reclaimed memtable may participate in eviction.
+            if (dbwrap->db->p->logMgr->isLogStoreMode()) {
                 target_dbs.push_back(dbwrap->db);
             }
             cursor = skiplist_next(&dbm->dbMap, cursor);

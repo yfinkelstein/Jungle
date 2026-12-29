@@ -1835,8 +1835,8 @@ Status LogMgr::doLogReclaim() {
 Status LogMgr::doBackgroundLogReclaimIfNecessary() {
     const DBConfig* db_config = getDbConfig();
 
-    // Only in log store mode.
-    if (!db_config->logSectionOnly) return Status();
+    // Match the worker's eligibility. A zero TTL disables both eviction and lazy reload.
+    if (!isLogStoreMode()) return Status();
 
     if (numMemtables > db_config->maxKeepingMemtables) {
         DBMgr* db_mgr = DBMgr::getWithoutInit();
