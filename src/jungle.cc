@@ -440,6 +440,17 @@ Status DB::getLastSyncedLogFileNum(uint64_t& log_file_num_out) {
     return p->logMgr->getLastSyncedLogFileNum(log_file_num_out);
 }
 
+/** Plan against the live log-only manifest without changing its retained prefix. */
+Status DB::planLogReclaim(uint64_t target_bytes,
+                          uint64_t max_purge_seq,
+                          uint64_t& purge_seq_out) {
+    purge_seq_out = 0;
+    Status s;
+    EP(p->checkHandleValidity());
+    if (!p->dbConfig.logSectionOnly) return Status::INVALID_MODE;
+    return p->logMgr->planLogReclaim(target_bytes, max_purge_seq, purge_seq_out);
+}
+
 Status DB::getCheckpoints(std::list<uint64_t>& chk_out) {
     Status s;
     EP( p->checkHandleValidity() );

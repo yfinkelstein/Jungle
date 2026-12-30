@@ -443,6 +443,20 @@ public:
     Status getLastSyncedLogFileNum(uint64_t& log_file_num_out);
 
     /**
+     * Plan a log-only purge that would release complete files while leaving
+     * the on-disk bytes of the live files as close as possible to target_bytes.
+     * The returned sequence is inclusive, at most max_purge_seq, and zero
+     * when no eligible purge improves the estimate. Files already removed
+     * from the manifest do not count toward the target.
+     *
+     * This is an estimate of the current layout. The caller must verify its
+     * retention bounds before passing the sequence to flushLogs.
+     */
+    Status planLogReclaim(uint64_t target_bytes,
+                          uint64_t max_purge_seq,
+                          uint64_t& purge_seq_out);
+
+    /**
      * Get the list of checkpoint markers.
      *
      * @param[out] chk_out Checkpoint markers.

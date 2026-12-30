@@ -896,6 +896,65 @@ DB::ColdLog LogMgr::readColdLog(uint64_t first, uint64_t last) {
     return file->readColdLog(opt.fOps, first, end);
 }
 
+/** Use the first sequence of a surviving file as a purge point. flushLogs
+ * removes files preceding the one that contains the purge sequence. */
+Status LogMgr::planLogReclaim(uint64_t target_bytes,
+                              uint64_t max_purge_seq,
+                              uint64_t& purge_seq_out) {
+    purge_seq_out = 0;
+    // Flush and rollback can change the first file. Appends may extend or
+    // rotate the tail while the planner samples sizes.
+    OpSemaWrapper flush_guard(&flushSema, getDbConfig()->serializeMultiThreadedLogFlush);
+    if (!flush_guard.acquire() || getVisibleSeqBarrier())
+        return Status::OPERATION_IN_PROGRESS;
+
+    uint64_t first_file = 0;
+    uint64_t last_file = 0;
+    Status s;
+    EP(mani->getMinLogFileNum(first_file));
+    EP(mani->getMaxLogFileNum(last_file));
+    if (first_file == last_file) return Status();
+
+    /** Record an eligible cutoff and its savings before choosing a byte target. */
+    struct Cutoff {
+        /** First entry of the file that the purge would keep on disk. */
+        uint64_t sequence;
+        /** Bytes in all live files before that file. */
+        uint64_t reclaimed;
+    };
+    std::vector<Cutoff> cutoffs;
+    uint64_t live_bytes = 0;
+    uint64_t earlier_end = 0;
+    for (uint64_t number = first_file; number <= last_file; ++number) {
+        LogFileInfoGuard current(mani->getLogFileInfoP(number, true));
+        if (current.empty() || current->isRemoved())
+            return Status::OPERATION_IN_PROGRESS;
+
+        const auto start = current.file()->getMinSeqNum();
+        const auto synced = current.file()->getSyncedSeqNum();
+        if (number != first_file && valid_number(start) && start > earlier_end &&
+            start <= max_purge_seq && valid_number(synced) && synced >= start) {
+            cutoffs.push_back({start, live_bytes});
+        }
+        const auto end = current.file()->getMaxSeqNum();
+        if (valid_number(end)) earlier_end = std::max(earlier_end, end);
+        const auto bytes = FileMgr::fileSize(LogFile::getLogFileName(opt.path, opt.prefixNum, number));
+        if (!bytes) return Status::FILE_NOT_EXIST;
+        if (bytes > UINT64_MAX - live_bytes) return Status::OUT_OF_RANGE;
+        live_bytes += bytes;
+    }
+    if (live_bytes <= target_bytes) return Status();
+    const auto excess = live_bytes - target_bytes;
+    auto best_distance = excess;
+    for (const auto& cutoff: cutoffs) {
+        const auto distance = cutoff.reclaimed > excess ? cutoff.reclaimed - excess : excess - cutoff.reclaimed;
+        if (distance >= best_distance) break;
+        purge_seq_out = cutoff.sequence;
+        best_distance = distance;
+    }
+    return Status();
+}
+
 Status LogMgr::getSN(const uint64_t seq_num, Record& rec_out) {
     Status s;
     LogFileInfo* linfo;

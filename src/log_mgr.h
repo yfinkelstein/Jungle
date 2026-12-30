@@ -192,6 +192,11 @@ public:
     /** Pin one immutable manifest range during a quiescent recovery scan. */
     DB::ColdLog readColdLog(uint64_t first, uint64_t last);
 
+    /** Estimate the log-only purge point from file sizes and sequence boundaries. */
+    Status planLogReclaim(uint64_t target_bytes,
+                          uint64_t max_purge_seq,
+                          uint64_t& purge_seq_out);
+
     // Returns pointer only.
     Status get(const uint64_t chk,
                std::list<LogFileInfo*>* l_list,

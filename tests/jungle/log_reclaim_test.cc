@@ -33,6 +33,56 @@ namespace log_reclaim_test {
 TestSuite::Msg mm;
 static const size_t WAIT_MS = 10 * 1000;
 
+/** Match the byte target to files that purge-only flush can unlink, including after reopening. */
+int log_reclaim_plan_test() {
+    std::string path;
+    TEST_SUITE_PREPARE_PATH(path);
+    jungle::DBConfig config;
+    TEST_CUSTOM_DB_CONFIG(config);
+    config.logSectionOnly = true;
+    config.maxEntriesInLogFile = 4;
+    jungle::DB* db = nullptr;
+    CHK_Z(jungle::init(jungle::GlobalConfig()));
+    CHK_Z(jungle::DB::open(&db, path, config));
+    const std::string body(1000, 'a');
+    for (uint64_t seq = 1; seq <= 12; ++seq) {
+        const auto key = std::to_string(seq);
+        CHK_Z(db->setSN(seq, jungle::KV(key, body)));
+    }
+    CHK_Z(db->sync(true));
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::DB::open(&db, path, config));
+
+    const auto oldest_bytes = jungle::FileMgr::fileSize(path + "/log0000_00000000");
+    const auto middle_bytes = jungle::FileMgr::fileSize(path + "/log0000_00000001");
+    const auto newest_bytes = jungle::FileMgr::fileSize(path + "/log0000_00000002");
+    CHK_TRUE(oldest_bytes && middle_bytes && newest_bytes);
+    uint64_t purge_seq = 0;
+    CHK_Z(db->planLogReclaim(middle_bytes + newest_bytes, 4, purge_seq));
+    CHK_EQ(0, purge_seq);
+    CHK_Z(db->planLogReclaim(middle_bytes + newest_bytes, 5, purge_seq));
+    CHK_EQ(5, purge_seq);
+    CHK_Z(db->planLogReclaim(newest_bytes, 12, purge_seq));
+    CHK_EQ(9, purge_seq);
+    CHK_Z(db->planLogReclaim(oldest_bytes + middle_bytes + newest_bytes - 1, 12, purge_seq));
+    CHK_EQ(0, purge_seq);
+
+    jungle::FlushOptions purge;
+    purge.purgeOnly = true;
+    CHK_Z(db->flushLogs(purge, 5));
+    uint64_t first = 0;
+    CHK_Z(db->getMinSeqNum(first));
+    CHK_EQ(6, first);
+    CHK_Z(db->planLogReclaim(middle_bytes + newest_bytes, 12, purge_seq));
+    CHK_EQ(0, purge_seq);
+    CHK_Z(db->planLogReclaim(newest_bytes, 12, purge_seq));
+    CHK_EQ(9, purge_seq);
+    CHK_Z(jungle::DB::close(db));
+    CHK_Z(jungle::shutdown());
+    TEST_SUITE_CLEANUP_PATH();
+    return 0;
+}
+
 /** Only dense, whole, immutable files may bypass point lookup. Keep the first batch
  * across close to verify ownership. A stale physical overwrite must never win. */
 int cold_log_recovery_test() {
@@ -3399,6 +3449,7 @@ int main(int argc, char** argv) {
 
     //ts.options.printTestMessage = true;
     ts.doTest("cold log recovery", cold_log_recovery_test);
+    ts.doTest("log reclaim plan", log_reclaim_plan_test);
     ts.doTest("prepared empty WAL rollover", prepared_empty_wal_rollover_test);
     ts.doTest("exhausted WAL rollover", exhausted_wal_rollover_test);
     ts.doTest("basic log reclaim test",
