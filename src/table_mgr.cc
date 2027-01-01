@@ -985,6 +985,17 @@ Status TableMgr::get(DB* snap_handle,
                 continue;
             }
 
+            // Table writes use the Jungle sequence as the ForestDB custom sequence.
+            // The pinned commit marker bounds every record visible in this file.
+            if (snap_tables && !latest_rec.empty()) {
+                const auto image = snap_tables->images.find(table->file);
+                if (image != snap_tables->images.end() && image->second && image->second->fdbSeqnum &&
+                    image->second->fdbSeqnum <= latest_rec.seqNum) {
+                    table->done();
+                    continue;
+                }
+            }
+
             Record new_rec;
             // WARNING: SHOULD NOT free `key` here
             //          as it is given by caller.
